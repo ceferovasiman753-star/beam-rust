@@ -11,7 +11,10 @@ build on the first try.
   silhouette with long hood and trunk) on primitive
   `FloatArray`s, solved with a Position Based Dynamics solver at 120 Hz
   substeps — unconditionally stable, unlike raw force springs.
-- Per-beam **stiffness, damping and a plastic-deformation threshold**.
+- **Shape matching** to a rigid factory reference (per-node strength
+  weakened by accumulated damage) keeps the body from accordioning
+  under acceleration/braking while real dents persist; per-beam
+  **stiffness, damping and a plastic-deformation threshold**.
   Impacts are measured (approach speed along the contact normal):
   light taps do not dent, hard hits yield the contact zone, drag
   neighbouring nodes inward, permanently creep rest lengths (clamped

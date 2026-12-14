@@ -314,8 +314,8 @@ class GLRenderer(
             targetY = desiredY - upY * pitchDrop
             targetZ = desiredZ + lookHz * 10f - upZ * pitchDrop
             camUpX = upX; camUpY = upY; camUpZ = upZ
-            smoothPos = 30.0
-            smoothTarget = 30.0
+            smoothPos = 18.0
+            smoothTarget = 22.0
         } else if (cameraMode == 2) {
             // Hood cam: low over the front axle row (xi=5, nodes 20..23).
             val fx = (sim.pos[60] + sim.pos[63] + sim.pos[66] + sim.pos[69]) / 4f
@@ -329,8 +329,8 @@ class GLRenderer(
             targetY = desiredY - upY * pitchDropHood
             targetZ = desiredZ + lookHz * 12f - upZ * pitchDropHood
             camUpX = upX; camUpY = upY; camUpZ = upZ
-            smoothPos = 25.0
-            smoothTarget = 25.0
+            smoothPos = 15.0
+            smoothTarget = 20.0
         } else {
             // Chase cam: behind/above, pulls back and rises with speed.
             // Free-look rotates the orbit position and the look target.

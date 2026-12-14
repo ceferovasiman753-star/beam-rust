@@ -84,6 +84,8 @@ class SoftBodySim {
     private val factoryReach = FloatArray(NODE_COUNT)    // node -> neighbour-centroid distance when new
     private val neighbourSum = FloatArray(NODE_COUNT * 3)
     private val neighbourCount = IntArray(NODE_COUNT)
+    private val shapeRef = FloatArray(NODE_COUNT * 3) // factory local coords, centroid-centred
+    private val nodeDamage = FloatArray(NODE_COUNT)   // per-node damage 0..1 (weakens shape matching)
 
     // Beams.
     val beamA = IntArray(MAX_BEAMS)
@@ -228,12 +230,30 @@ class SoftBodySim {
             invMass[i] = 1f / if (i < LOWER_COUNT) 50f else 35f
         }
 
+        // Shape-matching reference: factory local coords relative to centroid.
+        var refCx = 0f
+        var refCy = 0f
+        var refCz = 0f
+        for (i in 0 until NODE_COUNT) {
+            refCx += local[i * 3]
+            refCy += local[i * 3 + 1]
+            refCz += local[i * 3 + 2]
+        }
+        refCx /= NODE_COUNT
+        refCy /= NODE_COUNT
+        refCz /= NODE_COUNT
+        for (i in 0 until NODE_COUNT) {
+            shapeRef[i * 3] = local[i * 3] - refCx
+            shapeRef[i * 3 + 1] = local[i * 3 + 1] - refCy
+            shapeRef[i * 3 + 2] = local[i * 3 + 2] - refCz
+        }
+
         // Beams: lower frame (both cell diagonals for shear stiffness).
         for (xi in 0 until 6) for (zi in 0 until 4) {
-            addBeam(local, xi * 4 + zi, (xi + 1) * 4 + zi, 0.30f, 0.18f, 0.16f)
+            addBeam(local, xi * 4 + zi, (xi + 1) * 4 + zi, 0.38f, 0.28f, 0.16f)
         }
         for (xi in 0 until 7) for (zi in 0 until 3) {
-            addBeam(local, xi * 4 + zi, xi * 4 + zi + 1, 0.30f, 0.18f, 0.16f)
+            addBeam(local, xi * 4 + zi, xi * 4 + zi + 1, 0.38f, 0.28f, 0.16f)
         }
         for (xi in 0 until 6) for (zi in 0 until 3) {
             addBeam(local, xi * 4 + zi, (xi + 1) * 4 + zi + 1, 0.12f, 0.10f, 0.22f)
@@ -241,10 +261,10 @@ class SoftBodySim {
         }
         // Beams: cabin frame (both diagonals too).
         for (xi in 0 until 4) for (zi in 0 until 3) {
-            addBeam(local, 28 + xi * 3 + zi, 28 + (xi + 1) * 3 + zi, 0.22f, 0.15f, 0.18f)
+            addBeam(local, 28 + xi * 3 + zi, 28 + (xi + 1) * 3 + zi, 0.30f, 0.24f, 0.18f)
         }
         for (xi in 0 until 5) for (zi in 0 until 2) {
-            addBeam(local, 28 + xi * 3 + zi, 28 + xi * 3 + zi + 1, 0.22f, 0.15f, 0.18f)
+            addBeam(local, 28 + xi * 3 + zi, 28 + xi * 3 + zi + 1, 0.30f, 0.24f, 0.18f)
         }
         for (xi in 0 until 4) for (zi in 0 until 2) {
             addBeam(local, 28 + xi * 3 + zi, 28 + (xi + 1) * 3 + zi + 1, 0.10f, 0.08f, 0.24f)
@@ -327,6 +347,7 @@ class SoftBodySim {
             beamBroken[i] = false
         }
         impactCooldown.fill(0f)
+        nodeDamage.fill(0f)
         suspDamage.fill(0f)
         suspPrev.fill(0f)
         drivePrev.fill(0f)
@@ -419,6 +440,7 @@ class SoftBodySim {
     private fun crushAround(node: Int, nx: Float, ny: Float, nz: Float, dent: Float, strength: Float, shrinkRest: Boolean) {
         if (strength > impactShake) impactShake = strength
         impactCooldown[node] = 0.30f
+        nodeDamage[node] = (nodeDamage[node] + 0.25f + 0.55f * strength).coerceAtMost(1f)
         for (bi in 0 until beamCount) {
             val a = beamA[bi]
             val b = beamB[bi]
@@ -450,6 +472,92 @@ class SoftBodySim {
             pos[oo] -= nx * push
             pos[oo + 1] -= ny * push
             pos[oo + 2] -= nz * push
+            nodeDamage[other] = (nodeDamage[other] + 0.15f + 0.35f * strength).coerceAtMost(1f)
+        }
+    }
+
+    /**
+     * Shape matching: pull nodes toward the factory shape placed at the
+     * current centroid in the car's current heading/side/up frame. This is
+     * what stops the body accordioning under acceleration/braking forces:
+     * undamaged nodes are held almost rigidly (k~0.40/substep), while
+     * damaged nodes are barely held (k~0.04) so real dents persist via
+     * the yielded beams. Zero allocation, primitive loops only.
+     */
+    private fun shapeMatch() {
+        var cx = 0f
+        var cy = 0f
+        var cz = 0f
+        for (i in 0 until NODE_COUNT) {
+            val o = i * 3
+            cx += pos[o]
+            cy += pos[o + 1]
+            cz += pos[o + 2]
+        }
+        cx /= NODE_COUNT
+        cy /= NODE_COUNT
+        cz /= NODE_COUNT
+
+        // Full 3D body basis: forward = front row - rear row (includes
+        // pitch on ramps/jumps), side = forward x world-up, up = side x fwd.
+        var fwdX = heading[0]
+        var fwdY = 0f
+        var fwdZ = heading[2]
+        run {
+            var fx = pos[72] + pos[75] + pos[78] + pos[81]
+            var fy = pos[73] + pos[76] + pos[79] + pos[82]
+            var fz = pos[74] + pos[77] + pos[80] + pos[83]
+            var rx2 = pos[0] + pos[3] + pos[6] + pos[9]
+            var ry2 = pos[1] + pos[4] + pos[7] + pos[10]
+            var rz2 = pos[2] + pos[5] + pos[8] + pos[11]
+            fx -= rx2
+            fy -= ry2
+            fz -= rz2
+            val flen = sqrt(fx * fx + fy * fy + fz * fz)
+            if (flen > 1e-4f) {
+                fwdX = fx / flen
+                fwdY = fy / flen
+                fwdZ = fz / flen
+            }
+        }
+        var sideX = -fwdZ
+        var sideY = 0f
+        var sideZ = fwdX
+        val slen = sqrt(sideX * sideX + sideZ * sideZ)
+        if (slen > 1e-4f) {
+            sideX /= slen
+            sideZ /= slen
+        } else {
+            sideX = side[0]
+            sideY = side[1]
+            sideZ = side[2]
+        }
+        var ux = sideY * fwdZ - sideZ * fwdY
+        var uy = sideZ * fwdX - sideX * fwdZ
+        var uz = sideX * fwdY - sideY * fwdX
+        val ulen = sqrt(ux * ux + uy * uy + uz * uz)
+        if (ulen > 1e-4f) {
+            ux /= ulen
+            uy /= ulen
+            uz /= ulen
+        } else {
+            ux = 0f
+            uy = 1f
+            uz = 0f
+        }
+
+        for (i in 0 until NODE_COUNT) {
+            val o = i * 3
+            val rx = shapeRef[o]
+            val ry = shapeRef[o + 1]
+            val rz = shapeRef[o + 2]
+            val tx = cx + fwdX * rx + ux * ry + sideX * rz
+            val ty = cy + fwdY * rx + uy * ry + sideY * rz
+            val tz = cz + fwdZ * rx + uz * ry + sideZ * rz
+            val k = 0.40f * (1f - nodeDamage[i] * 0.9f)
+            pos[o] += (tx - pos[o]) * k
+            pos[o + 1] += (ty - pos[o + 1]) * k
+            pos[o + 2] += (tz - pos[o + 2]) * k
         }
     }
 
@@ -744,6 +852,8 @@ class SoftBodySim {
                     val astrain = abs(strain)
                     if (astrain > beamPlastic[bi]) {
                         damage = (damage + (astrain - beamPlastic[bi]) * 1.5f).coerceAtMost(0.85f)
+                        nodeDamage[a] = (nodeDamage[a] + 0.12f).coerceAtMost(1f)
+                        nodeDamage[b] = (nodeDamage[b] + 0.12f).coerceAtMost(1f)
                         rest += (dist - rest) * 0.30f // permanent deformation
                         rest = rest.coerceIn(beamRestOrig[bi] * REST_MIN_RATIO, beamRestOrig[bi] * REST_MAX_RATIO)
                         if (astrain > 0.75f) {
@@ -772,7 +882,12 @@ class SoftBodySim {
             for (i in 0 until NODE_COUNT) collideNode(i, it == 0)
         }
 
-        // Dent hard, but never let the lattice explode or invert.
+        // Shape matching holds the rigid factory silhouette during normal
+        // driving (damaged zones stay dented); then re-collide so the
+        // correction can never push a node into the ground/obstacles,
+        // and clamp reach so the lattice can never explode or invert.
+        shapeMatch()
+        for (i in 0 until NODE_COUNT) collideNode(i, false)
         limitDeformation()
 
         // Velocities from positions (+ scrape friction when touching ground).
