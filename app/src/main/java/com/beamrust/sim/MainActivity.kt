@@ -75,7 +75,7 @@ class MainActivity : Activity() {
     private fun cycleCamera() {
         val rend = renderer ?: return
         val mode = (rend.cameraMode + 1) % 3
-        rend.setCameraMode(mode)
+        rend.applyCameraMode(mode)
         btnCamera.text = when (mode) {
             0 -> "Camera: Chase"
             1 -> "Camera: Cockpit"

@@ -36,7 +36,7 @@ class GLRenderer(
     /** 0 = chase (third person), 1 = cockpit, 2 = hood/bonnet. */
     @Volatile var cameraMode = 0
 
-    fun setCameraMode(mode: Int) {
+    fun applyCameraMode(mode: Int) {
         cameraMode = mode
         snapCamera = true
     }
