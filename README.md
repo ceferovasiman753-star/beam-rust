@@ -7,7 +7,8 @@ build on the first try.
 
 ## Soft-body physics (`SoftBodySim.kt`)
 
-- Body as a **27-node mass–spring lattice** (~100 beams) on primitive
+- Body as a **43-node mass–spring lattice** (~170 beams, sedan
+  silhouette with long hood and trunk) on primitive
   `FloatArray`s, solved with a Position Based Dynamics solver at 120 Hz
   substeps — unconditionally stable, unlike raw force springs.
 - Per-beam **stiffness, damping and a plastic-deformation threshold**.
@@ -33,14 +34,16 @@ build on the first try.
   steering/rolling wheels — every panel vertex is blended from live
   soft-body nodes, so the whole skin dents with the lattice.
 - Three cameras (HUD button or `C` key): smooth speed-aware chase cam,
-  cockpit cam glued to the (deforming) roof with impact shake, and a
-  low hood cam.
+  cockpit cam glued to the (deforming) roof with impact shake and
+  the windshield glass hidden so the road stays visible, plus a
+  low hood cam. Dragging a finger on the upper screen freely looks
+  around in every mode; **Reset View** re-centres it.
 - **Swipe steering**: drag a finger left/right on the lower screen to
   steer proportionally; releasing centres the wheel smoothly. GAS/BRAKE
   pedals, Reset, camera and graphics buttons sit on top of the swipe
   area, so multitouch (pedal + swipe at once) works. Arrows/WASD too.
 - Speedometer and a **Graphics: High/Low** toggle
-  (High = filled damage-tinted panels + detail skin + node markers +
+  (High = filled damage-tinted panels + detail skin +
   dense grid + edges, Low = wireframe beams + coarse grid).
 - Car panels/beams are tinted by live beam strain and accumulated
   damage (orange → yellow → red) so deformation reads at a glance.

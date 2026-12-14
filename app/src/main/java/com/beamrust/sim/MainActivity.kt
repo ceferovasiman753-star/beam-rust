@@ -22,6 +22,7 @@ class MainActivity : Activity() {
     private lateinit var speedText: TextView
     private lateinit var btnQuality: Button
     private lateinit var btnCamera: Button
+    private lateinit var btnCamReset: Button
     private val input = InputState()
     private var renderer: GLRenderer? = null
     private var lastSpeedShown = -1
@@ -30,6 +31,11 @@ class MainActivity : Activity() {
     private var swipePointerId = -1
     private var swipeStartX = 0f
     private var swipeWidthPx = 200f
+
+    // Camera-swipe gesture state (separate tracked pointer on the cam area).
+    private var camPointerId = -1
+    private var camLastX = 0f
+    private var camLastY = 0f
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -40,6 +46,7 @@ class MainActivity : Activity() {
         speedText = findViewById(R.id.speedText)
         btnQuality = findViewById(R.id.btnQuality)
         btnCamera = findViewById(R.id.btnCamera)
+        btnCamReset = findViewById(R.id.btnCamReset)
         swipeWidthPx = resources.displayMetrics.density * 150f
 
         val sim = SoftBodySim()
@@ -58,12 +65,16 @@ class MainActivity : Activity() {
         bindHoldButton(R.id.btnGas) { input.gas = it }
         bindHoldButton(R.id.btnBrake) { input.brake = it }
         bindSwipeSteering()
+        bindCameraSwipe()
 
         findViewById<Button>(R.id.btnReset).setOnClickListener {
             rend.resetRequested = true
         }
         btnCamera.setOnClickListener {
             cycleCamera()
+        }
+        btnCamReset.setOnClickListener {
+            rend.resetCamLook()
         }
         btnQuality.setOnClickListener {
             rend.highQuality = !rend.highQuality
@@ -90,6 +101,57 @@ class MainActivity : Activity() {
      * Pedal buttons are separate views on top, so gas/brake can be held
      * with other fingers at the same time (multitouch-safe).
      */
+    /**
+     * Camera look-around swipe on the upper screen area: dragging turns
+     * the view (orbit in chase mode, look direction in cockpit/hood).
+     * Tracked by pointer id on its own view, so it never conflicts with
+     * steering swipes or held pedals (multitouch-safe).
+     */
+    private fun bindCameraSwipe() {
+        val area = findViewById<View>(R.id.camArea)
+        area.setOnTouchListener { view, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    if (camPointerId == -1) {
+                        camPointerId = event.getPointerId(0)
+                        camLastX = event.x
+                        camLastY = event.y
+                    }
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (camPointerId != -1) {
+                        var idx = -1
+                        var p = 0
+                        while (p < event.pointerCount) {
+                            if (event.getPointerId(p) == camPointerId) idx = p
+                            p++
+                        }
+                        if (idx >= 0) {
+                            val x = event.getX(idx)
+                            val y = event.getY(idx)
+                            val dx = x - camLastX
+                            val dy = y - camLastY
+                            camLastX = x
+                            camLastY = y
+                            // Drag right -> look right; drag down -> look down.
+                            renderer?.addCamLook(dx * 0.0045f, dy * 0.0045f)
+                        }
+                    }
+                }
+                MotionEvent.ACTION_POINTER_UP -> {
+                    val idx = event.actionIndex
+                    if (event.getPointerId(idx) == camPointerId) {
+                        camPointerId = -1
+                    }
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    camPointerId = -1
+                }
+            }
+            true
+        }
+    }
+
     private fun bindSwipeSteering() {
         val area = findViewById<View>(R.id.steerArea)
         area.setOnTouchListener { view, event ->
@@ -152,6 +214,7 @@ class MainActivity : Activity() {
     override fun onPause() {
         super.onPause()
         swipePointerId = -1
+        camPointerId = -1
         input.clear()
         if (::glView.isInitialized) glView.onPause()
     }

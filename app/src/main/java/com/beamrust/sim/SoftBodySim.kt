@@ -8,9 +8,10 @@ import kotlin.math.sqrt
 /**
  * Soft-body vehicle physics on primitive arrays only.
  *
- * The car is a lattice of 27 point masses joined by beams (springs),
- * solved with a Position-Based Dynamics distance-constraint solver at
- * 120 Hz substeps. Beams have per-beam stiffness, axial damping and a
+ * The car is a lattice of 43 point masses (sedan silhouette: long hood,
+ * cabin, trunk) joined by beams (springs), solved with a Position-Based
+ * Dynamics distance-constraint solver at a fixed 120 Hz step. Beams have
+ * per-beam stiffness, axial damping and a
  * plastic-deformation threshold: beyond it the rest length creeps
  * permanently (crumpled bodywork) and stiffness drops; extreme strain
  * breaks the beam. Four raycast-suspension wheels apply engine, brake,
@@ -25,8 +26,13 @@ import kotlin.math.sqrt
 class SoftBodySim {
 
     companion object {
-        const val NODE_COUNT = 27
-        const val MAX_BEAMS = 256
+        const val NODE_COUNT = 43
+        const val LOWER_COUNT = 28
+        const val LOWER_NX = 7
+        const val LOWER_NZ = 4
+        const val UPPER_NX = 5
+        const val UPPER_NZ = 3
+        const val MAX_BEAMS = 320
         const val MAX_FACE_INDICES = 1536
         const val WHEEL_COUNT = 4
 
@@ -107,6 +113,10 @@ class SoftBodySim {
     private val wheelSpeed = FloatArray(WHEEL_COUNT)
     private val wheelContact = BooleanArray(WHEEL_COUNT)
     private val suspDamage = FloatArray(WHEEL_COUNT) // permanent sag after bottoming-out
+    private val suspPrev = FloatArray(WHEEL_COUNT)   // previous suspension force (rate limiter)
+    private val drivePrev = FloatArray(WHEEL_COUNT)  // previous drive force (smoother)
+    private val latPrev = FloatArray(WHEEL_COUNT)    // previous lateral force (smoother)
+    private var physicsAcc = 0f // fixed-step accumulator
 
     // Car frame + readback for the camera.
     val heading = FloatArray(3)
@@ -168,7 +178,7 @@ class SoftBodySim {
     private fun nearestLower(local: FloatArray, tx: Float, tz: Float): Int {
         var best = 0
         var bestD = Float.MAX_VALUE
-        for (i in 0 until 15) {
+        for (i in 0 until LOWER_COUNT) {
             val dx = local[i * 3] - tx
             val dz = local[i * 3 + 2] - tz
             val d = dx * dx + dz * dz
@@ -178,22 +188,36 @@ class SoftBodySim {
     }
 
     private fun buildCar() {
-        // Local lattice: lower 5x3 at y=1.02, cabin 4x3 at y=1.85.
+        // Local lattice, BMW E39 / 7-series style sedan silhouette:
+        // lower body 7x4 (long hood, wide mid flank, tapered nose),
+        // cabin 5x3 (sloped rear glass, flat roof, sloped windshield).
+        // Node order: lower xi*4+zi (xi 0..6 rear->front), then upper
+        // 28+xi*3+zi (xi 0..4 rear glass -> windshield).
         val local = FloatArray(NODE_COUNT * 3)
+        val lowerX = floatArrayOf(-2.3f, -1.65f, -1.0f, -0.35f, 0.35f, 1.15f, 1.95f)
+        val lowerHalfZ = floatArrayOf(0.82f, 0.92f, 0.95f, 0.95f, 0.95f, 0.92f, 0.80f)
+        val lowerY = floatArrayOf(1.12f, 1.02f, 1.00f, 1.02f, 1.04f, 1.02f, 0.92f)
+        val upperX = floatArrayOf(-1.9f, -1.0f, -0.1f, 0.7f, 1.35f)
+        val upperHalfZ = floatArrayOf(0.62f, 0.72f, 0.74f, 0.72f, 0.62f)
+        val upperY = floatArrayOf(1.55f, 1.78f, 1.82f, 1.78f, 1.52f)
         var idx = 0
-        for (xi in 0 until 5) {
-            val x = -2f + xi.toFloat()
-            for (zi in 0 until 3) {
-                val z = -0.9f + zi.toFloat() * 0.9f
-                local[idx * 3] = x; local[idx * 3 + 1] = 1.02f; local[idx * 3 + 2] = z
+        for (xi in 0 until LOWER_NX) {
+            val half = lowerHalfZ[xi]
+            for (zi in 0 until LOWER_NZ) {
+                val z = -half + zi.toFloat() * (2f * half / 3f)
+                local[idx * 3] = lowerX[xi]
+                local[idx * 3 + 1] = lowerY[xi]
+                local[idx * 3 + 2] = z
                 idx++
             }
         }
-        for (xi in 0 until 4) {
-            val x = -1.5f + xi.toFloat()
-            for (zi in 0 until 3) {
-                val z = -0.7f + zi.toFloat() * 0.7f
-                local[idx * 3] = x; local[idx * 3 + 1] = 1.85f; local[idx * 3 + 2] = z
+        for (xi in 0 until UPPER_NX) {
+            val half = upperHalfZ[xi]
+            for (zi in 0 until UPPER_NZ) {
+                val z = -half + zi.toFloat() * half
+                local[idx * 3] = upperX[xi]
+                local[idx * 3 + 1] = upperY[xi]
+                local[idx * 3 + 2] = z
                 idx++
             }
         }
@@ -201,66 +225,72 @@ class SoftBodySim {
             spawnPos[i * 3] = local[i * 3] + SPAWN_X
             spawnPos[i * 3 + 1] = local[i * 3 + 1]
             spawnPos[i * 3 + 2] = local[i * 3 + 2]
-            invMass[i] = 1f / if (i < 15) 70f else 45f
+            invMass[i] = 1f / if (i < LOWER_COUNT) 50f else 35f
         }
 
-        // Beams: lower frame.
+        // Beams: lower frame (both cell diagonals for shear stiffness).
+        for (xi in 0 until 6) for (zi in 0 until 4) {
+            addBeam(local, xi * 4 + zi, (xi + 1) * 4 + zi, 0.30f, 0.18f, 0.16f)
+        }
+        for (xi in 0 until 7) for (zi in 0 until 3) {
+            addBeam(local, xi * 4 + zi, xi * 4 + zi + 1, 0.30f, 0.18f, 0.16f)
+        }
+        for (xi in 0 until 6) for (zi in 0 until 3) {
+            addBeam(local, xi * 4 + zi, (xi + 1) * 4 + zi + 1, 0.12f, 0.10f, 0.22f)
+            addBeam(local, (xi + 1) * 4 + zi, xi * 4 + zi + 1, 0.12f, 0.10f, 0.22f)
+        }
+        // Beams: cabin frame (both diagonals too).
         for (xi in 0 until 4) for (zi in 0 until 3) {
-            addBeam(local, xi * 3 + zi, (xi + 1) * 3 + zi, 0.30f, 0.18f, 0.16f)
+            addBeam(local, 28 + xi * 3 + zi, 28 + (xi + 1) * 3 + zi, 0.22f, 0.15f, 0.18f)
         }
         for (xi in 0 until 5) for (zi in 0 until 2) {
-            addBeam(local, xi * 3 + zi, xi * 3 + zi + 1, 0.30f, 0.18f, 0.16f)
+            addBeam(local, 28 + xi * 3 + zi, 28 + xi * 3 + zi + 1, 0.22f, 0.15f, 0.18f)
         }
         for (xi in 0 until 4) for (zi in 0 until 2) {
-            addBeam(local, xi * 3 + zi, (xi + 1) * 3 + zi + 1, 0.12f, 0.10f, 0.22f)
+            addBeam(local, 28 + xi * 3 + zi, 28 + (xi + 1) * 3 + zi + 1, 0.10f, 0.08f, 0.24f)
+            addBeam(local, 28 + (xi + 1) * 3 + zi, 28 + xi * 3 + zi + 1, 0.10f, 0.08f, 0.24f)
         }
-        // Beams: cabin frame.
-        for (xi in 0 until 3) for (zi in 0 until 3) {
-            addBeam(local, 15 + xi * 3 + zi, 15 + (xi + 1) * 3 + zi, 0.22f, 0.15f, 0.18f)
-        }
-        for (xi in 0 until 4) for (zi in 0 until 2) {
-            addBeam(local, 15 + xi * 3 + zi, 15 + xi * 3 + zi + 1, 0.22f, 0.15f, 0.18f)
-        }
-        for (xi in 0 until 3) for (zi in 0 until 2) {
-            addBeam(local, 15 + xi * 3 + zi, 15 + (xi + 1) * 3 + zi + 1, 0.10f, 0.08f, 0.24f)
-        }
-        // Cross links cabin <-> lower frame.
-        for (ui in 0 until 12) {
-            val ux = local[(15 + ui) * 3]
-            val uz = local[(15 + ui) * 3 + 2]
-            for (li in 0 until 15) {
+        // Cross links cabin <-> lower frame (pillars + diagonals).
+        for (ui in 0 until 15) {
+            val ux = local[(28 + ui) * 3]
+            val uz = local[(28 + ui) * 3 + 2]
+            for (li in 0 until LOWER_COUNT) {
                 val dx = abs(ux - local[li * 3])
                 val dz = abs(uz - local[li * 3 + 2])
-                if (dx <= 0.51f && dz <= 0.71f) {
-                    addBeam(local, 15 + ui, li, 0.14f, 0.10f, 0.22f)
+                if (dx <= 0.46f && dz <= 0.55f) {
+                    addBeam(local, 28 + ui, li, 0.14f, 0.10f, 0.22f)
                 }
             }
         }
 
-        // Faces: floor, roof, front/rear, sides.
-        for (xi in 0 until 4) for (zi in 0 until 2) {
-            addQuad(xi * 3 + zi, (xi + 1) * 3 + zi, (xi + 1) * 3 + zi + 1, xi * 3 + zi + 1)
+        // Faces: floor (36 tris), roof (16), front/rear glass (8), sides (20).
+        // The renderer colours by these fixed triangle ranges.
+        for (xi in 0 until 6) for (zi in 0 until 3) {
+            addQuad(xi * 4 + zi, (xi + 1) * 4 + zi, (xi + 1) * 4 + zi + 1, xi * 4 + zi + 1)
         }
-        for (xi in 0 until 3) for (zi in 0 until 2) {
-            addQuad(15 + xi * 3 + zi, 15 + (xi + 1) * 3 + zi, 15 + (xi + 1) * 3 + zi + 1, 15 + xi * 3 + zi + 1)
+        for (xi in 0 until 4) for (zi in 0 until 2) {
+            addQuad(28 + xi * 3 + zi, 28 + (xi + 1) * 3 + zi, 28 + (xi + 1) * 3 + zi + 1, 28 + xi * 3 + zi + 1)
         }
         for (zi in 0 until 2) {
-            addQuad(4 * 3 + zi, 4 * 3 + zi + 1, 15 + 3 * 3 + zi + 1, 15 + 3 * 3 + zi)
-            addQuad(zi + 1, zi, 15 + zi, 15 + zi + 1)
+            // Windshield panel: nose row (xi=6) -> upper front row (xi=4).
+            addQuad(6 * 4 + zi, 6 * 4 + zi + 1, 28 + 4 * 3 + zi + 1, 28 + 4 * 3 + zi)
+            // Rear glass panel: tail row (xi=0) -> upper rear row (xi=0).
+            addQuad(zi + 1, zi, 28 + zi, 28 + zi + 1)
         }
-        for (ziSide in 0 until 3 step 2) {
+        for (ziSide in 0 until 4 step 3) {
             val uzi = if (ziSide == 0) 0 else 2
-            for (xi in 0 until 3) {
-                val a = nearestLower(local, local[(15 + xi * 3 + uzi) * 3], local[(15 + xi * 3 + uzi) * 3 + 2])
-                val b = nearestLower(local, local[(15 + (xi + 1) * 3 + uzi) * 3], local[(15 + (xi + 1) * 3 + uzi) * 3 + 2])
-                addQuad(a, b, 15 + (xi + 1) * 3 + uzi, 15 + xi * 3 + uzi)
+            for (xi in 0 until 4) {
+                val a = nearestLower(local, local[(28 + xi * 3 + uzi) * 3], local[(28 + xi * 3 + uzi) * 3 + 2])
+                val b = nearestLower(local, local[(28 + (xi + 1) * 3 + uzi) * 3], local[(28 + (xi + 1) * 3 + uzi) * 3 + 2])
+                addQuad(a, b, 28 + (xi + 1) * 3 + uzi, 28 + xi * 3 + uzi)
             }
-            addTri(ziSide, 3 + ziSide, 15 + uzi)
-            addTri(12 + ziSide, 15 + 9 + uzi, 9 + ziSide)
+            addTri(ziSide, 4 + ziSide, 28 + uzi)
+            addTri(24 + ziSide, 28 + 12 + uzi, 20 + ziSide)
         }
 
-        // Wheel attach nodes: FL(4,0)=12, FR(4,2)=14, RL(0,0)=0, RR(0,2)=2.
-        wheelAttach[0] = 12; wheelAttach[1] = 14; wheelAttach[2] = 0; wheelAttach[3] = 2
+        // Wheel attach nodes: front axle xi=5, rear axle xi=1.
+        // FL=20, FR=23, RL=4, RR=7.
+        wheelAttach[0] = 20; wheelAttach[1] = 23; wheelAttach[2] = 4; wheelAttach[3] = 7
         for (i in 0 until WHEEL_COUNT) wheelRadius[i] = WHEEL_RADIUS
 
         // Factory reach: distance from each node to its neighbours' centroid.
@@ -298,6 +328,10 @@ class SoftBodySim {
         }
         impactCooldown.fill(0f)
         suspDamage.fill(0f)
+        suspPrev.fill(0f)
+        drivePrev.fill(0f)
+        latPrev.fill(0f)
+        physicsAcc = 0f
         impactShake = 0f
         for (wi in 0 until WHEEL_COUNT) {
             val a = wheelAttach[wi] * 3
@@ -341,11 +375,11 @@ class SoftBodySim {
     // ------------------------------------------------------------------ stepping
 
     private fun computeHeading() {
-        // Front lower row: nodes 12,13,14. Rear lower row: nodes 0,1,2.
-        val fx = (pos[36] + pos[39] + pos[42]) / 3f
-        val fz = (pos[38] + pos[41] + pos[44]) / 3f
-        val rx = (pos[0] + pos[3] + pos[6]) / 3f
-        val rz = (pos[2] + pos[5] + pos[8]) / 3f
+        // Front lower row xi=6: nodes 24,25,26,27. Rear row xi=0: nodes 0,1,2,3.
+        val fx = (pos[72] + pos[75] + pos[78] + pos[81]) / 4f
+        val fz = (pos[74] + pos[77] + pos[80] + pos[83]) / 4f
+        val rx = (pos[0] + pos[3] + pos[6] + pos[9]) / 4f
+        val rz = (pos[2] + pos[5] + pos[8] + pos[11]) / 4f
         val dx = fx - rx
         val dz = fz - rz
         val len = sqrt(dx * dx + dz * dz)
@@ -456,7 +490,7 @@ class SoftBodySim {
         }
     }
 
-    private fun applyWheels() {
+    private fun applyWheels(h: Float) {
         val hx = heading[0]; val hz = heading[2]
         val sx0 = side[0]; val sz0 = side[2]
         for (wi in 0 until WHEEL_COUNT) {
@@ -487,7 +521,13 @@ class SoftBodySim {
                 val dmg = suspDamage[wi]
                 val effRest = SUSP_REST - dmg * 0.18f
                 val compression = (effRest + WHEEL_RADIUS) - distToGround
-                suspForce = (compression * 30000f * (1f - dmg * 0.35f) - avy * 1200f).coerceIn(0f, 32000f)
+                // Stiffer spring + much stronger damping than before: the old
+                // setup was heavily underdamped and bounced on flat ground.
+                val suspRaw = (compression * 36000f * (1f - dmg * 0.35f) - avy * 3200f).coerceIn(0f, 42000f)
+                // Rate-limit force changes between substeps (no force spikes).
+                val suspDeltaMax = 60000f * h
+                suspForce = suspRaw.coerceIn(suspPrev[wi] - suspDeltaMax, suspPrev[wi] + suspDeltaMax)
+                suspPrev[wi] = suspForce
 
                 // Bottoming-out on a hard landing: permanent suspension sag
                 // plus plastic yielding of the beams around the attach node.
@@ -500,16 +540,22 @@ class SoftBodySim {
                 vf = avx * wfx + avz * wfz
                 val vl = avx * wsx + avz * wsz
 
-                val enginePerWheel = if (front) 1700f else 2300f
+                val enginePerWheel = if (front) 2200f else 2800f
                 var drive = inputThrottle * enginePerWheel
                 if (inputBrake > 0f) {
-                    if (vf > 0.5f) drive += -vf * inputBrake * 2200f
-                    else drive += -inputBrake * 900f // reverse
+                    if (vf > 0.5f) drive += -vf * inputBrake * 2600f
+                    else drive += -inputBrake * 1100f // reverse
                 }
                 drive += -vf * 60f // rolling resistance
+                val driveDeltaMax = 45000f * h
+                drive = drive.coerceIn(drivePrev[wi] - driveDeltaMax, drivePrev[wi] + driveDeltaMax)
+                drivePrev[wi] = drive
 
                 val maxLat = suspForce * 1.05f + 250f
-                val lat = (-vl * 2000f).coerceIn(-maxLat, maxLat)
+                var lat = (-vl * 2600f).coerceIn(-maxLat, maxLat)
+                val latDeltaMax = 60000f * h
+                lat = lat.coerceIn(latPrev[wi] - latDeltaMax, latPrev[wi] + latDeltaMax)
+                latPrev[wi] = lat
 
                 var px = wfx * drive + wsx * lat
                 var pz = wfz * drive + wsz * lat
@@ -521,6 +567,10 @@ class SoftBodySim {
                 }
                 force[a] += px
                 force[a + 2] += pz
+            } else {
+                suspPrev[wi] = 0f
+                drivePrev[wi] = 0f
+                latPrev[wi] = 0f
             }
             force[a + 1] += suspForce
 
@@ -534,7 +584,7 @@ class SoftBodySim {
     }
 
     private fun collideNode(i: Int, registerImpact: Boolean) {
-        val r = if (i < 15) 0.22f else 0.18f
+        val r = if (i < LOWER_COUNT) 0.20f else 0.17f
         val o = i * 3
         var x = pos[o]; var y = pos[o + 1]; var z = pos[o + 2]
 
@@ -636,7 +686,7 @@ class SoftBodySim {
             }
         }
         force.fill(0f)
-        applyWheels()
+        applyWheels(h)
 
         // Aerodynamic drag per node.
         for (i in 0 until NODE_COUNT) {
@@ -722,8 +772,8 @@ class SoftBodySim {
             vel[o + 2] = (pos[o + 2] - prevPos[o + 2]) * invH
             if (groundContact[i]) {
                 if (vel[o + 1] < 0f) vel[o + 1] = 0f
-                vel[o] *= 0.82f
-                vel[o + 2] *= 0.82f
+                vel[o] *= 0.94f
+                vel[o + 2] *= 0.94f
             }
         }
 
@@ -751,6 +801,18 @@ class SoftBodySim {
             vel[bo] -= dx * cb; vel[bo + 1] -= dy * cb; vel[bo + 2] -= dz * cb
         }
 
+        // Cap node velocity: no spikes, no launch-into-orbit glitches.
+        for (i in 0 until NODE_COUNT) {
+            val o = i * 3
+            val sp2 = vel[o] * vel[o] + vel[o + 1] * vel[o + 1] + vel[o + 2] * vel[o + 2]
+            if (sp2 > 2025f) {
+                val k = 45f / sqrt(sp2)
+                vel[o] *= k
+                vel[o + 1] *= k
+                vel[o + 2] *= k
+            }
+        }
+
         // Sync prevPos with damped velocities, spin wheels.
         for (i in 0 until NODE_COUNT) {
             val o = i * 3
@@ -774,11 +836,15 @@ class SoftBodySim {
 
     fun step(dtRaw: Float) {
         if (dtRaw.isNaN() || dtRaw <= 0f) return
-        val dt = if (dtRaw > 0.05f) 0.05f else dtRaw
-        var n = ((dt / SUBSTEP) + 0.999f).toInt()
-        if (n < 1) n = 1
-        if (n > 6) n = 6
-        val h = dt / n
-        for (i in 0 until n) substep(h)
+        // Fixed 120 Hz physics with an accumulator: frame-rate jitter can
+        // no longer change the effective step size (a source of bouncing).
+        physicsAcc += if (dtRaw > 0.1f) 0.1f else dtRaw
+        var steps = 0
+        while (physicsAcc >= SUBSTEP && steps < 8) {
+            substep(SUBSTEP)
+            physicsAcc -= SUBSTEP
+            steps++
+        }
+        if (physicsAcc >= SUBSTEP) physicsAcc = 0f // drop backlog, avoid spiral of death
     }
 }

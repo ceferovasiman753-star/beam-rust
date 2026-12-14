@@ -9,6 +9,17 @@
         android:layout_width="match_parent"
         android:layout_height="match_parent" />
 
+    <!-- Invisible camera-swipe area (upper screen). All buttons and the
+         steering strip below are declared later and stay on top, so a
+         camera drag never conflicts with pedals or steering (multitouch). -->
+    <View
+        android:id="@+id/camArea"
+        android:layout_width="match_parent"
+        android:layout_height="300dp"
+        android:layout_gravity="top|center_horizontal"
+        android:background="#00000000"
+        android:focusable="false" />
+
     <!-- Invisible swipe-steering area (bottom strip). Pedal/reset/camera
          buttons declared later in the layout sit on top of it, so they
          stay fully usable while another finger swipes to steer. -->
@@ -66,6 +77,17 @@
             android:layout_marginEnd="8dp"
             android:background="#66000000"
             android:text="Camera: Chase"
+            android:textColor="#FFFFFF"
+            android:textSize="12sp"
+            android:focusable="false" />
+
+        <Button
+            android:id="@+id/btnCamReset"
+            android:layout_width="100dp"
+            android:layout_height="48dp"
+            android:layout_marginEnd="8dp"
+            android:background="#66000000"
+            android:text="Reset View"
             android:textColor="#FFFFFF"
             android:textSize="12sp"
             android:focusable="false" />

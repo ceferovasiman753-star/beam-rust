@@ -64,11 +64,14 @@ class GLRenderer(
     // Dynamic car/wheel buffers + beam rest-length lookup (built once per surface).
     private var beamVerts = FloatArray(0)
     private var faceVerts = FloatArray(0)
-    private var pointVerts = FloatArray(0)
+    private var faceVertCount = 0
     private var wheelVerts = FloatArray(0)
     private var spokeVerts = FloatArray(0)
     private var detailVerts = FloatArray(0)
     private var detailVertCount = 0
+    private var glassVerts = FloatArray(0)
+    private var glassVertCount = 0
+    private var detailOut: FloatArray = FloatArray(0)
     private val detailPos = FloatArray(MAX_DETAIL_POINTS * 3)
     private val beamRestOrig = HashMap<Int, Float>()
     private val beamIndexByKey = HashMap<Int, Int>()
@@ -82,13 +85,27 @@ class GLRenderer(
     private var snapCamera = true
     private var steerSmooth = 0f
 
+    /** Free-look offsets from camera swipe: yaw>0 = look right, pitch>0 = look down. */
+    @Volatile var camLookYaw = 0f
+    @Volatile var camLookPitch = 0f
+
+    fun addCamLook(dYaw: Float, dPitch: Float) {
+        camLookYaw = (camLookYaw + dYaw).coerceIn(-1.4f, 1.4f)
+        camLookPitch = (camLookPitch + dPitch).coerceIn(-0.7f, 0.9f)
+    }
+
+    fun resetCamLook() {
+        camLookYaw = 0f
+        camLookPitch = 0f
+    }
+
     private var lastFrameNs = 0L
     private var lastSpeed = -1
 
     companion object {
         private const val TAG = "BeamRust-GL"
         private const val STRIDE = 9
-        private const val MAX_DETAIL_POINTS = 96
+        private const val MAX_DETAIL_POINTS = 128
         private const val MAX_DETAIL_VERTS = 384
         private const val WHEEL_SEGMENTS = 14
         private val WHEEL_STEP = (2.0 * Math.PI / WHEEL_SEGMENTS).toFloat()
@@ -132,10 +149,11 @@ class GLRenderer(
 
         beamVerts = FloatArray(sim.beamCount * 2 * STRIDE)
         faceVerts = FloatArray(sim.faceIndexCount * STRIDE)
-        pointVerts = FloatArray(SoftBodySim.NODE_COUNT * STRIDE)
         wheelVerts = FloatArray(SoftBodySim.WHEEL_COUNT * 2 * WHEEL_SEGMENTS * 3 * STRIDE)
         spokeVerts = FloatArray(SoftBodySim.WHEEL_COUNT * 2 * 2 * STRIDE)
         detailVerts = FloatArray(MAX_DETAIL_VERTS * STRIDE)
+        glassVerts = FloatArray(MAX_DETAIL_VERTS * STRIDE)
+        detailOut = detailVerts
 
         camPos[0] = -22f; camPos[1] = 5.2f; camPos[2] = 0f
         camTarget[0] = -9f; camTarget[1] = 1.4f; camTarget[2] = 0f
@@ -212,16 +230,17 @@ class GLRenderer(
 
         if (highQuality) {
             fillFaceVerts()
-            drawBuffer(faceVerts, G.GL_TRIANGLES)
+            drawBuffer(faceVerts, G.GL_TRIANGLES, faceVertCount)
             fillDetailVerts()
             drawBuffer(detailVerts, G.GL_TRIANGLES, detailVertCount)
+            // Glass panels are hidden in cockpit mode so the windshield
+            // never blocks the driver's view.
+            if (cameraMode != 1) {
+                drawBuffer(glassVerts, G.GL_TRIANGLES, glassVertCount)
+            }
         }
         fillBeamVerts()
         drawBuffer(beamVerts, G.GL_LINES)
-        if (highQuality) {
-            fillPointVerts()
-            drawBuffer(pointVerts, G.GL_POINTS)
-        }
         fillWheelVerts()
         drawBuffer(wheelVerts, G.GL_TRIANGLES)
         drawBuffer(spokeVerts, G.GL_LINES)
@@ -243,26 +262,33 @@ class GLRenderer(
         var luy = 0f
         var luz = 0f
         var i = 0
-            while (i < 15) {
+            while (i < SoftBodySim.LOWER_COUNT) {
                 lux += sim.pos[i * 3]; luy += sim.pos[i * 3 + 1]; luz += sim.pos[i * 3 + 2]
                 i++
             }
             var uux = 0f
             var uuy = 0f
             var uuz = 0f
-            i = 15
+            i = SoftBodySim.LOWER_COUNT
             while (i < SoftBodySim.NODE_COUNT) {
                 uux += sim.pos[i * 3]; uuy += sim.pos[i * 3 + 1]; uuz += sim.pos[i * 3 + 2]
                 i++
             }
-            var dx = uux / 12f - lux / 15f
-            var dy = uuy / 12f - luy / 15f
-            var dz = uuz / 12f - luz / 15f
+            var dx = uux / 15f - lux / 28f
+            var dy = uuy / 15f - luy / 28f
+            var dz = uuz / 15f - luz / 28f
             val len = sqrt(dx * dx + dy * dy + dz * dz)
             if (len > 1e-4f) {
                 dx /= len; dy /= len; dz /= len
                 upX = dx; upY = dy; upZ = dz
             }
+        // Free-look direction: heading rotated by -camLookYaw about +Y
+        // (positive yaw = dragged right = look right toward +side).
+        val lookCos = cos(camLookYaw.toDouble()).toFloat()
+        val lookSin = sin(camLookYaw.toDouble()).toFloat()
+        val lookHx = hx * lookCos - hz * lookSin
+        val lookHz = hx * lookSin + hz * lookCos
+
         val speedAbs = abs(sim.forwardSpeed)
         var desiredX: Float
         var desiredY: Float
@@ -274,48 +300,53 @@ class GLRenderer(
         var smoothTarget = 9.0
 
         if (cameraMode == 1) {
-            // Cockpit: just behind the windshield header (upper front nodes
-            // 24,25,26). Follows roof deformation directly, plus a small
-            // shake proportional to the last impact strength.
-            val fx = (sim.pos[72] + sim.pos[75] + sim.pos[78]) / 3f
-            val fy = (sim.pos[73] + sim.pos[76] + sim.pos[79]) / 3f
-            val fz = (sim.pos[74] + sim.pos[77] + sim.pos[80]) / 3f
+            // Cockpit: just behind the windshield header (upper roof-front
+            // row xi=3, nodes 37,38,39). Follows roof deformation directly,
+            // plus a small shake proportional to the last impact strength.
+            // The eye sits well behind the glass plane; glass faces are not
+            // drawn in this mode, so the road/hood stay fully visible.
+            val fx = (sim.pos[111] + sim.pos[114] + sim.pos[117]) / 3f
+            val fy = (sim.pos[112] + sim.pos[115] + sim.pos[118]) / 3f
+            val fz = (sim.pos[113] + sim.pos[116] + sim.pos[119]) / 3f
             val shake = sim.impactShake
             val shakeY = sin(sim.simTime * 37f).toDouble().toFloat() * shake * 0.045f
             val shakeS = cos(sim.simTime * 43f).toDouble().toFloat() * shake * 0.03f
             desiredX = fx - hx * 0.55f + sxv * shakeS
             desiredY = fy - upY * 0.02f + shakeY
             desiredZ = fz - hz * 0.55f + szv * shakeS
-            targetX = desiredX + hx * 10f - upX * 0.25f
-            targetY = desiredY - upY * 0.25f
-            targetZ = desiredZ + hz * 10f - upZ * 0.25f
+            val pitchDrop = 0.25f + camLookPitch * 3f
+            targetX = desiredX + lookHx * 10f - upX * pitchDrop
+            targetY = desiredY - upY * pitchDrop
+            targetZ = desiredZ + lookHz * 10f - upZ * pitchDrop
             camUpX = upX; camUpY = upY; camUpZ = upZ
             smoothPos = 30.0
             smoothTarget = 30.0
         } else if (cameraMode == 2) {
-            // Hood cam: low over the front lower row (nodes 12,13,14).
-            val fx = (sim.pos[36] + sim.pos[39] + sim.pos[42]) / 3f
-            val fy = (sim.pos[37] + sim.pos[40] + sim.pos[43]) / 3f
-            val fz = (sim.pos[38] + sim.pos[41] + sim.pos[44]) / 3f
-            desiredX = fx + hx * 0.85f + upX * 0.55f
+            // Hood cam: low over the front axle row (xi=5, nodes 20..23).
+            val fx = (sim.pos[60] + sim.pos[63] + sim.pos[66] + sim.pos[69]) / 4f
+            val fy = (sim.pos[61] + sim.pos[64] + sim.pos[67] + sim.pos[70]) / 4f
+            val fz = (sim.pos[62] + sim.pos[65] + sim.pos[68] + sim.pos[71]) / 4f
+            desiredX = fx + lookHx * 0.85f + upX * 0.55f
             desiredY = fy + upY * 0.55f
-            desiredZ = fz + hz * 0.85f + upZ * 0.55f
-            targetX = desiredX + hx * 12f - upX * 0.35f
-            targetY = desiredY - upY * 0.35f
-            targetZ = desiredZ + hz * 12f - upZ * 0.35f
+            desiredZ = fz + lookHz * 0.85f + upZ * 0.55f
+            val pitchDropHood = 0.35f + camLookPitch * 3f
+            targetX = desiredX + lookHx * 12f - upX * pitchDropHood
+            targetY = desiredY - upY * pitchDropHood
+            targetZ = desiredZ + lookHz * 12f - upZ * pitchDropHood
             camUpX = upX; camUpY = upY; camUpZ = upZ
             smoothPos = 25.0
             smoothTarget = 25.0
         } else {
             // Chase cam: behind/above, pulls back and rises with speed.
+            // Free-look rotates the orbit position and the look target.
             val dist = (10f + speedAbs * 0.10f).coerceAtMost(13f)
             val height = 4.0f + speedAbs * 0.03f
-            desiredX = sim.centerX - hx * dist
-            desiredY = sim.centerY + height
-            desiredZ = sim.centerZ - hz * dist
-            targetX = sim.centerX + hx * 3f
-            targetY = sim.centerY + 0.7f
-            targetZ = sim.centerZ + hz * 3f
+            desiredX = sim.centerX - lookHx * dist
+            desiredY = sim.centerY + height + camLookPitch * 3f
+            desiredZ = sim.centerZ - lookHz * dist
+            targetX = sim.centerX + lookHx * 3f
+            targetY = sim.centerY + 0.7f - camLookPitch * 1.5f
+            targetZ = sim.centerZ + lookHz * 3f
             camUpX = 0f; camUpY = 1f; camUpZ = 0f
         }
 
@@ -413,35 +444,32 @@ class GLRenderer(
             if (s3 > s) s = s3
             val t = (s / 0.35f).coerceIn(0f, 1f)
             // Base colour by zone (face order fixed in SoftBodySim.buildCar):
-            // tris 0-15 floor, 16-27 roof, 28-35 windshield/rear glass, 36+ sides.
+            // tris 0-35 floor, 36-51 roof, 52-59 windshield/rear glass, 60+ sides.
             var br = 0.85f
             var bg = 0.32f
             var bb = 0.05f
-            if (tri < 16) {
+            if (tri < 36) {
                 br = 0.13f; bg = 0.13f; bb = 0.15f
-            } else if (tri < 28) {
+            } else if (tri < 52) {
                 br = 0.78f; bg = 0.26f; bb = 0.04f
-            } else if (tri < 36) {
+            } else if (tri < 60) {
                 br = 0.06f; bg = 0.13f; bb = 0.20f
             }
-            val r = br + (1f - br) * t
-            val g = bg + (0.05f - bg) * t
-            val bl = bb + (0.02f - bb) * t
-            putVert(faceVerts, v, ax, ay, az, nx, ny, nz, r, g, bl); v++
-            putVert(faceVerts, v, sim.pos[bo], sim.pos[bo + 1], sim.pos[bo + 2], nx, ny, nz, r, g, bl); v++
-            putVert(faceVerts, v, sim.pos[co], sim.pos[co + 1], sim.pos[co + 2], nx, ny, nz, r, g, bl); v++
+            // In cockpit mode the windshield/rear-glass tris are skipped
+            // entirely so nothing blocks the road ahead of the driver.
+            val skipTri = cameraMode == 1 && tri >= 52 && tri < 60
+            if (!skipTri) {
+                val r = br + (1f - br) * t
+                val g = bg + (0.05f - bg) * t
+                val bl = bb + (0.02f - bb) * t
+                putVert(faceVerts, v, ax, ay, az, nx, ny, nz, r, g, bl); v++
+                putVert(faceVerts, v, sim.pos[bo], sim.pos[bo + 1], sim.pos[bo + 2], nx, ny, nz, r, g, bl); v++
+                putVert(faceVerts, v, sim.pos[co], sim.pos[co + 1], sim.pos[co + 2], nx, ny, nz, r, g, bl); v++
+            }
             f += 3
             tri++
         }
-    }
-
-    private fun fillPointVerts() {
-        var i = 0
-        while (i < SoftBodySim.NODE_COUNT) {
-            val o = i * 3
-            putVert(pointVerts, i, sim.pos[o], sim.pos[o + 1], sim.pos[o + 2], 0f, 0f, 0f, 1f, 1f, 1f)
-            i++
-        }
+        faceVertCount = v * STRIDE
     }
 
     // ------------------------------------------------------------------ car detail panels
@@ -478,9 +506,9 @@ class GLRenderer(
         }
         val off = 0.025f
         val oxOff = ox * off; val oyOff = oy * off; val ozOff = oz * off
-        putVert(detailVerts, v, ax + oxOff, ay + oyOff, az + ozOff, nx, ny, nz, r, g, b)
-        putVert(detailVerts, v + 1, detailPos[bb] + oxOff, detailPos[bb + 1] + oyOff, detailPos[bb + 2] + ozOff, nx, ny, nz, r, g, b)
-        putVert(detailVerts, v + 2, detailPos[c] + oxOff, detailPos[c + 1] + oyOff, detailPos[c + 2] + ozOff, nx, ny, nz, r, g, b)
+        putVert(detailOut, v, ax + oxOff, ay + oyOff, az + ozOff, nx, ny, nz, r, g, b)
+        putVert(detailOut, v + 1, detailPos[bb] + oxOff, detailPos[bb + 1] + oyOff, detailPos[bb + 2] + ozOff, nx, ny, nz, r, g, b)
+        putVert(detailOut, v + 2, detailPos[c] + oxOff, detailPos[c + 1] + oyOff, detailPos[c + 2] + ozOff, nx, ny, nz, r, g, b)
         return v + 3
     }
 
@@ -504,21 +532,21 @@ class GLRenderer(
         var luy = 0f
         var luz = 0f
         var i = 0
-            while (i < 15) {
+            while (i < SoftBodySim.LOWER_COUNT) {
                 lux += sim.pos[i * 3]; luy += sim.pos[i * 3 + 1]; luz += sim.pos[i * 3 + 2]
                 i++
             }
             var uux = 0f
             var uuy = 0f
             var uuz = 0f
-            i = 15
+            i = SoftBodySim.LOWER_COUNT
             while (i < SoftBodySim.NODE_COUNT) {
                 uux += sim.pos[i * 3]; uuy += sim.pos[i * 3 + 1]; uuz += sim.pos[i * 3 + 2]
                 i++
             }
-            var dx = uux / 12f - lux / 15f
-            var dy = uuy / 12f - luy / 15f
-            var dz = uuz / 12f - luz / 15f
+            var dx = uux / 15f - lux / 28f
+            var dy = uuy / 15f - luy / 28f
+            var dz = uuz / 15f - luz / 28f
             val len = sqrt(dx * dx + dy * dy + dz * dz)
             if (len > 1e-4f) {
                 dx /= len; dy /= len; dz /= len
@@ -528,143 +556,173 @@ class GLRenderer(
         val hintTopY = upY * 0.9f
         val hintTopZ = hz * 0.35f + upZ * 0.9f
 
-        // Hood (front lower row -> windshield base blends).
-        setDetailPoint(0, 12, 1f, 12, 0f, 0f, upY * 0.02f, 0f)
-        setDetailPoint(1, 13, 1f, 13, 0f, 0f, upY * 0.02f, 0f)
-        setDetailPoint(2, 14, 1f, 14, 0f, 0f, upY * 0.02f, 0f)
-        setDetailPoint(3, 9, 0.55f, 24, 0.45f, 0f, upY * 0.02f, 0f)
-        setDetailPoint(4, 10, 0.55f, 25, 0.45f, 0f, upY * 0.02f, 0f)
-        setDetailPoint(5, 11, 0.55f, 26, 0.45f, 0f, upY * 0.02f, 0f)
-        // Windshield top edge = upper front row.
-        setDetailPoint(6, 24, 1f, 24, 0f, 0f, 0f, 0f)
-        setDetailPoint(7, 25, 1f, 25, 0f, 0f, 0f, 0f)
-        setDetailPoint(8, 26, 1f, 26, 0f, 0f, 0f, 0f)
-        // Roof mid row.
-        setDetailPoint(9, 21, 1f, 21, 0f, 0f, 0f, 0f)
-        setDetailPoint(10, 22, 1f, 22, 0f, 0f, 0f, 0f)
-        setDetailPoint(11, 23, 1f, 23, 0f, 0f, 0f, 0f)
-        // Rear glass base/top.
-        setDetailPoint(12, 15, 0.45f, 3, 0.55f, 0f, upY * 0.02f, 0f)
-        setDetailPoint(13, 16, 0.45f, 4, 0.55f, 0f, upY * 0.02f, 0f)
-        setDetailPoint(14, 17, 0.45f, 5, 0.55f, 0f, upY * 0.02f, 0f)
-        setDetailPoint(15, 15, 1f, 15, 0f, 0f, 0f, 0f)
-        setDetailPoint(16, 16, 1f, 16, 0f, 0f, 0f, 0f)
-        setDetailPoint(17, 17, 1f, 17, 0f, 0f, 0f, 0f)
-        // Side windows: top edge (cabin side row) + mid blends to lower side row.
-        setDetailPoint(18, 15, 1f, 15, 0f, 0f, 0f, 0f)
-        setDetailPoint(19, 18, 1f, 18, 0f, 0f, 0f, 0f)
-        setDetailPoint(20, 21, 1f, 21, 0f, 0f, 0f, 0f)
-        setDetailPoint(21, 24, 1f, 24, 0f, 0f, 0f, 0f)
-        setDetailPoint(22, 15, 0.5f, 3, 0.5f, 0f, 0f, 0f)
-        setDetailPoint(23, 18, 0.5f, 6, 0.5f, 0f, 0f, 0f)
-        setDetailPoint(24, 21, 0.5f, 9, 0.5f, 0f, 0f, 0f)
-        setDetailPoint(25, 24, 0.5f, 12, 0.5f, 0f, 0f, 0f)
-        setDetailPoint(26, 17, 1f, 17, 0f, 0f, 0f, 0f)
-        setDetailPoint(27, 20, 1f, 20, 0f, 0f, 0f, 0f)
-        setDetailPoint(28, 23, 1f, 23, 0f, 0f, 0f, 0f)
-        setDetailPoint(29, 26, 1f, 26, 0f, 0f, 0f, 0f)
-        setDetailPoint(30, 17, 0.5f, 5, 0.5f, 0f, 0f, 0f)
-        setDetailPoint(31, 20, 0.5f, 8, 0.5f, 0f, 0f, 0f)
-        setDetailPoint(32, 23, 0.5f, 11, 0.5f, 0f, 0f, 0f)
-        setDetailPoint(33, 26, 0.5f, 14, 0.5f, 0f, 0f, 0f)
-        // Front bumper (protrudes along heading).
-        setDetailPoint(34, 12, 1f, 12, 0f, hx * 0.20f, 0f, hz * 0.20f)
-        setDetailPoint(35, 13, 1f, 13, 0f, hx * 0.20f, 0f, hz * 0.20f)
-        setDetailPoint(36, 14, 1f, 14, 0f, hx * 0.20f, 0f, hz * 0.20f)
-        setDetailPoint(37, 12, 1f, 12, 0f, hx * 0.24f, -upY * 0.30f, hz * 0.24f)
-        setDetailPoint(38, 13, 1f, 13, 0f, hx * 0.24f, -upY * 0.30f, hz * 0.24f)
-        setDetailPoint(39, 14, 1f, 14, 0f, hx * 0.24f, -upY * 0.30f, hz * 0.24f)
-        // Rear bumper.
-        setDetailPoint(40, 0, 1f, 0, 0f, -hx * 0.20f, 0f, -hz * 0.20f)
-        setDetailPoint(41, 1, 1f, 1, 0f, -hx * 0.20f, 0f, -hz * 0.20f)
-        setDetailPoint(42, 2, 1f, 2, 0f, -hx * 0.20f, 0f, -hz * 0.20f)
-        setDetailPoint(43, 0, 1f, 0, 0f, -hx * 0.24f, -upY * 0.30f, -hz * 0.24f)
-        setDetailPoint(44, 1, 1f, 1, 0f, -hx * 0.24f, -upY * 0.30f, -hz * 0.24f)
-        setDetailPoint(45, 2, 1f, 2, 0f, -hx * 0.24f, -upY * 0.30f, -hz * 0.24f)
+        // Hood (nose row xi=6 -> windshield base blends with xi=5/upper xi=4).
+        setDetailPoint(0, 24, 1f, 24, 0f, 0f, upY * 0.02f, 0f)
+        setDetailPoint(1, 25, 0.5f, 26, 0.5f, 0f, upY * 0.02f, 0f)
+        setDetailPoint(2, 27, 1f, 27, 0f, 0f, upY * 0.02f, 0f)
+        setDetailPoint(3, 20, 0.55f, 40, 0.45f, 0f, upY * 0.02f, 0f)
+        setDetailPoint(4, 21, 0.55f, 41, 0.45f, 0f, upY * 0.02f, 0f)
+        setDetailPoint(5, 23, 0.55f, 42, 0.45f, 0f, upY * 0.02f, 0f)
+        // Windshield top edge = upper roof-front row xi=3.
+        setDetailPoint(6, 37, 1f, 37, 0f, 0f, 0f, 0f)
+        setDetailPoint(7, 38, 1f, 38, 0f, 0f, 0f, 0f)
+        setDetailPoint(8, 39, 1f, 39, 0f, 0f, 0f, 0f)
+        // Roof mid row xi=2.
+        setDetailPoint(9, 34, 1f, 34, 0f, 0f, 0f, 0f)
+        setDetailPoint(10, 35, 1f, 35, 0f, 0f, 0f, 0f)
+        setDetailPoint(11, 36, 1f, 36, 0f, 0f, 0f, 0f)
+        // Rear glass base (upper xi=0 blends to lower xi=1) / top (upper xi=1).
+        setDetailPoint(12, 28, 0.45f, 4, 0.55f, 0f, upY * 0.02f, 0f)
+        setDetailPoint(13, 29, 0.45f, 6, 0.55f, 0f, upY * 0.02f, 0f)
+        setDetailPoint(14, 30, 0.45f, 7, 0.55f, 0f, upY * 0.02f, 0f)
+        setDetailPoint(15, 31, 1f, 31, 0f, 0f, 0f, 0f)
+        setDetailPoint(16, 32, 1f, 32, 0f, 0f, 0f, 0f)
+        setDetailPoint(17, 33, 1f, 33, 0f, 0f, 0f, 0f)
+        // Side windows: top edge (cabin side rows) + mid blends to lower side row.
+        setDetailPoint(18, 28, 1f, 28, 0f, 0f, 0f, 0f)
+        setDetailPoint(19, 31, 1f, 31, 0f, 0f, 0f, 0f)
+        setDetailPoint(20, 34, 1f, 34, 0f, 0f, 0f, 0f)
+        setDetailPoint(21, 37, 1f, 37, 0f, 0f, 0f, 0f)
+        setDetailPoint(22, 40, 1f, 40, 0f, 0f, 0f, 0f)
+        setDetailPoint(23, 28, 0.5f, 4, 0.5f, 0f, 0f, 0f)
+        setDetailPoint(24, 31, 0.5f, 8, 0.5f, 0f, 0f, 0f)
+        setDetailPoint(25, 34, 0.5f, 12, 0.5f, 0f, 0f, 0f)
+        setDetailPoint(26, 37, 0.5f, 16, 0.5f, 0f, 0f, 0f)
+        setDetailPoint(27, 40, 0.5f, 20, 0.5f, 0f, 0f, 0f)
+        setDetailPoint(28, 30, 1f, 30, 0f, 0f, 0f, 0f)
+        setDetailPoint(29, 33, 1f, 33, 0f, 0f, 0f, 0f)
+        setDetailPoint(30, 36, 1f, 36, 0f, 0f, 0f, 0f)
+        setDetailPoint(31, 39, 1f, 39, 0f, 0f, 0f, 0f)
+        setDetailPoint(32, 42, 1f, 42, 0f, 0f, 0f, 0f)
+        setDetailPoint(33, 30, 0.5f, 7, 0.5f, 0f, 0f, 0f)
+        setDetailPoint(34, 33, 0.5f, 11, 0.5f, 0f, 0f, 0f)
+        setDetailPoint(35, 36, 0.5f, 15, 0.5f, 0f, 0f, 0f)
+        setDetailPoint(36, 39, 0.5f, 19, 0.5f, 0f, 0f, 0f)
+        setDetailPoint(37, 42, 0.5f, 23, 0.5f, 0f, 0f, 0f)
+        // Front bumper (protrudes along heading): top/bottom rows of xi=6.
+        setDetailPoint(38, 24, 1f, 24, 0f, hx * 0.20f, 0f, hz * 0.20f)
+        setDetailPoint(39, 25, 1f, 25, 0f, hx * 0.20f, 0f, hz * 0.20f)
+        setDetailPoint(40, 26, 1f, 26, 0f, hx * 0.20f, 0f, hz * 0.20f)
+        setDetailPoint(41, 27, 1f, 27, 0f, hx * 0.20f, 0f, hz * 0.20f)
+        setDetailPoint(42, 24, 1f, 24, 0f, hx * 0.24f, -upY * 0.30f, hz * 0.24f)
+        setDetailPoint(43, 25, 1f, 25, 0f, hx * 0.24f, -upY * 0.30f, hz * 0.24f)
+        setDetailPoint(44, 26, 1f, 26, 0f, hx * 0.24f, -upY * 0.30f, hz * 0.24f)
+        setDetailPoint(45, 27, 1f, 27, 0f, hx * 0.24f, -upY * 0.30f, hz * 0.24f)
+        // Rear bumper: rows of xi=0.
+        setDetailPoint(46, 0, 1f, 0, 0f, -hx * 0.20f, 0f, -hz * 0.20f)
+        setDetailPoint(47, 1, 1f, 1, 0f, -hx * 0.20f, 0f, -hz * 0.20f)
+        setDetailPoint(48, 2, 1f, 2, 0f, -hx * 0.20f, 0f, -hz * 0.20f)
+        setDetailPoint(49, 3, 1f, 3, 0f, -hx * 0.20f, 0f, -hz * 0.20f)
+        setDetailPoint(50, 0, 1f, 0, 0f, -hx * 0.24f, -upY * 0.30f, -hz * 0.24f)
+        setDetailPoint(51, 1, 1f, 1, 0f, -hx * 0.24f, -upY * 0.30f, -hz * 0.24f)
+        setDetailPoint(52, 2, 1f, 2, 0f, -hx * 0.24f, -upY * 0.30f, -hz * 0.24f)
+        setDetailPoint(53, 3, 1f, 3, 0f, -hx * 0.24f, -upY * 0.30f, -hz * 0.24f)
         // Headlights.
-        setDetailPoint(46, 12, 0.7f, 13, 0.3f, hx * 0.23f, upY * 0.02f, hz * 0.23f)
-        setDetailPoint(47, 14, 0.7f, 13, 0.3f, hx * 0.23f, upY * 0.02f, hz * 0.23f)
-        setDetailPoint(48, 12, 0.7f, 13, 0.3f, hx * 0.24f, -upY * 0.14f, hz * 0.24f)
-        setDetailPoint(49, 14, 0.7f, 13, 0.3f, hx * 0.24f, -upY * 0.14f, hz * 0.24f)
+        setDetailPoint(54, 24, 0.7f, 25, 0.3f, hx * 0.23f, upY * 0.02f, hz * 0.23f)
+        setDetailPoint(55, 27, 0.7f, 26, 0.3f, hx * 0.23f, upY * 0.02f, hz * 0.23f)
+        setDetailPoint(56, 24, 0.7f, 25, 0.3f, hx * 0.24f, -upY * 0.14f, hz * 0.24f)
+        setDetailPoint(57, 27, 0.7f, 26, 0.3f, hx * 0.24f, -upY * 0.14f, hz * 0.24f)
         // Taillights.
-        setDetailPoint(50, 0, 0.7f, 1, 0.3f, -hx * 0.23f, upY * 0.02f, -hz * 0.23f)
-        setDetailPoint(51, 2, 0.7f, 1, 0.3f, -hx * 0.23f, upY * 0.02f, -hz * 0.23f)
-        setDetailPoint(52, 0, 0.7f, 1, 0.3f, -hx * 0.24f, -upY * 0.14f, -hz * 0.24f)
-        setDetailPoint(53, 2, 0.7f, 1, 0.3f, -hx * 0.24f, -upY * 0.14f, -hz * 0.24f)
-        // Grille.
-        setDetailPoint(54, 12, 0.35f, 13, 0.65f, hx * 0.24f, 0f, hz * 0.24f)
-        setDetailPoint(55, 14, 0.35f, 13, 0.65f, hx * 0.24f, 0f, hz * 0.24f)
-        setDetailPoint(56, 12, 0.35f, 13, 0.65f, hx * 0.25f, -upY * 0.16f, hz * 0.25f)
-        setDetailPoint(57, 14, 0.35f, 13, 0.65f, hx * 0.25f, -upY * 0.16f, hz * 0.25f)
-        // Side skirts (left = -side, right = +side).
-        setDetailPoint(58, 0, 1f, 0, 0f, -sxv * 0.05f, 0f, -szv * 0.05f)
-        setDetailPoint(59, 3, 1f, 3, 0f, -sxv * 0.05f, 0f, -szv * 0.05f)
-        setDetailPoint(60, 6, 1f, 6, 0f, -sxv * 0.05f, 0f, -szv * 0.05f)
-        setDetailPoint(61, 9, 1f, 9, 0f, -sxv * 0.05f, 0f, -szv * 0.05f)
-        setDetailPoint(62, 12, 1f, 12, 0f, -sxv * 0.05f, 0f, -szv * 0.05f)
-        setDetailPoint(63, 0, 1f, 0, 0f, -sxv * 0.06f, -upY * 0.28f, -szv * 0.06f)
-        setDetailPoint(64, 3, 1f, 3, 0f, -sxv * 0.06f, -upY * 0.28f, -szv * 0.06f)
-        setDetailPoint(65, 6, 1f, 6, 0f, -sxv * 0.06f, -upY * 0.28f, -szv * 0.06f)
-        setDetailPoint(66, 9, 1f, 9, 0f, -sxv * 0.06f, -upY * 0.28f, -szv * 0.06f)
-        setDetailPoint(67, 12, 1f, 12, 0f, -sxv * 0.06f, -upY * 0.28f, -szv * 0.06f)
-        setDetailPoint(68, 2, 1f, 2, 0f, sxv * 0.05f, 0f, szv * 0.05f)
-        setDetailPoint(69, 5, 1f, 5, 0f, sxv * 0.05f, 0f, szv * 0.05f)
-        setDetailPoint(70, 8, 1f, 8, 0f, sxv * 0.05f, 0f, szv * 0.05f)
-        setDetailPoint(71, 11, 1f, 11, 0f, sxv * 0.05f, 0f, szv * 0.05f)
-        setDetailPoint(72, 14, 1f, 14, 0f, sxv * 0.05f, 0f, szv * 0.05f)
-        setDetailPoint(73, 2, 1f, 2, 0f, sxv * 0.06f, -upY * 0.28f, szv * 0.06f)
-        setDetailPoint(74, 5, 1f, 5, 0f, sxv * 0.06f, -upY * 0.28f, szv * 0.06f)
-        setDetailPoint(75, 8, 1f, 8, 0f, sxv * 0.06f, -upY * 0.28f, szv * 0.06f)
-        setDetailPoint(76, 11, 1f, 11, 0f, sxv * 0.06f, -upY * 0.28f, szv * 0.06f)
-        setDetailPoint(77, 14, 1f, 14, 0f, sxv * 0.06f, -upY * 0.28f, szv * 0.06f)
-        // Mirrors at the upper front corners.
-        setDetailPoint(78, 24, 1f, 24, 0f, -sxv * 0.24f, upY * 0.06f, -szv * 0.24f)
-        setDetailPoint(79, 24, 1f, 24, 0f, -sxv * 0.24f, -upY * 0.10f, -szv * 0.24f)
-        setDetailPoint(80, 24, 1f, 24, 0f, -sxv * 0.24f - hx * 0.16f, upY * 0.06f, -szv * 0.24f - hz * 0.16f)
-        setDetailPoint(81, 24, 1f, 24, 0f, -sxv * 0.24f - hx * 0.16f, -upY * 0.10f, -szv * 0.24f - hz * 0.16f)
-        setDetailPoint(82, 26, 1f, 26, 0f, sxv * 0.24f, upY * 0.06f, szv * 0.24f)
-        setDetailPoint(83, 26, 1f, 26, 0f, sxv * 0.24f, -upY * 0.10f, szv * 0.24f)
-        setDetailPoint(84, 26, 1f, 26, 0f, sxv * 0.24f - hx * 0.16f, upY * 0.06f, szv * 0.24f - hz * 0.16f)
-        setDetailPoint(85, 26, 1f, 26, 0f, sxv * 0.24f - hx * 0.16f, -upY * 0.10f, szv * 0.24f - hz * 0.16f)
+        setDetailPoint(58, 0, 0.7f, 1, 0.3f, -hx * 0.23f, upY * 0.02f, -hz * 0.23f)
+        setDetailPoint(59, 3, 0.7f, 2, 0.3f, -hx * 0.23f, upY * 0.02f, -hz * 0.23f)
+        setDetailPoint(60, 0, 0.7f, 1, 0.3f, -hx * 0.24f, -upY * 0.14f, -hz * 0.24f)
+        setDetailPoint(61, 3, 0.7f, 2, 0.3f, -hx * 0.24f, -upY * 0.14f, -hz * 0.24f)
+        // Grille (kidney centre).
+        setDetailPoint(62, 24, 0.35f, 25, 0.65f, hx * 0.24f, 0f, hz * 0.24f)
+        setDetailPoint(63, 27, 0.35f, 26, 0.65f, hx * 0.24f, 0f, hz * 0.24f)
+        setDetailPoint(64, 24, 0.35f, 25, 0.65f, hx * 0.25f, -upY * 0.16f, hz * 0.25f)
+        setDetailPoint(65, 27, 0.35f, 26, 0.65f, hx * 0.25f, -upY * 0.16f, hz * 0.25f)
+        // Side skirts (left = -side, right = +side), 7 points along each flank.
+        setDetailPoint(66, 0, 1f, 0, 0f, -sxv * 0.05f, 0f, -szv * 0.05f)
+        setDetailPoint(67, 4, 1f, 4, 0f, -sxv * 0.05f, 0f, -szv * 0.05f)
+        setDetailPoint(68, 8, 1f, 8, 0f, -sxv * 0.05f, 0f, -szv * 0.05f)
+        setDetailPoint(69, 12, 1f, 12, 0f, -sxv * 0.05f, 0f, -szv * 0.05f)
+        setDetailPoint(70, 16, 1f, 16, 0f, -sxv * 0.05f, 0f, -szv * 0.05f)
+        setDetailPoint(71, 20, 1f, 20, 0f, -sxv * 0.05f, 0f, -szv * 0.05f)
+        setDetailPoint(72, 24, 1f, 24, 0f, -sxv * 0.05f, 0f, -szv * 0.05f)
+        setDetailPoint(73, 0, 1f, 0, 0f, -sxv * 0.06f, -upY * 0.28f, -szv * 0.06f)
+        setDetailPoint(74, 4, 1f, 4, 0f, -sxv * 0.06f, -upY * 0.28f, -szv * 0.06f)
+        setDetailPoint(75, 8, 1f, 8, 0f, -sxv * 0.06f, -upY * 0.28f, -szv * 0.06f)
+        setDetailPoint(76, 12, 1f, 12, 0f, -sxv * 0.06f, -upY * 0.28f, -szv * 0.06f)
+        setDetailPoint(77, 16, 1f, 16, 0f, -sxv * 0.06f, -upY * 0.28f, -szv * 0.06f)
+        setDetailPoint(78, 20, 1f, 20, 0f, -sxv * 0.06f, -upY * 0.28f, -szv * 0.06f)
+        setDetailPoint(79, 24, 1f, 24, 0f, -sxv * 0.06f, -upY * 0.28f, -szv * 0.06f)
+        setDetailPoint(80, 3, 1f, 3, 0f, sxv * 0.05f, 0f, szv * 0.05f)
+        setDetailPoint(81, 7, 1f, 7, 0f, sxv * 0.05f, 0f, szv * 0.05f)
+        setDetailPoint(82, 11, 1f, 11, 0f, sxv * 0.05f, 0f, szv * 0.05f)
+        setDetailPoint(83, 15, 1f, 15, 0f, sxv * 0.05f, 0f, szv * 0.05f)
+        setDetailPoint(84, 19, 1f, 19, 0f, sxv * 0.05f, 0f, szv * 0.05f)
+        setDetailPoint(85, 23, 1f, 23, 0f, sxv * 0.05f, 0f, szv * 0.05f)
+        setDetailPoint(86, 27, 1f, 27, 0f, sxv * 0.05f, 0f, szv * 0.05f)
+        setDetailPoint(87, 3, 1f, 3, 0f, sxv * 0.06f, -upY * 0.28f, szv * 0.06f)
+        setDetailPoint(88, 7, 1f, 7, 0f, sxv * 0.06f, -upY * 0.28f, szv * 0.06f)
+        setDetailPoint(89, 11, 1f, 11, 0f, sxv * 0.06f, -upY * 0.28f, szv * 0.06f)
+        setDetailPoint(90, 15, 1f, 15, 0f, sxv * 0.06f, -upY * 0.28f, szv * 0.06f)
+        setDetailPoint(91, 19, 1f, 19, 0f, sxv * 0.06f, -upY * 0.28f, szv * 0.06f)
+        setDetailPoint(92, 23, 1f, 23, 0f, sxv * 0.06f, -upY * 0.28f, szv * 0.06f)
+        setDetailPoint(93, 27, 1f, 27, 0f, sxv * 0.06f, -upY * 0.28f, szv * 0.06f)
+        // Mirrors at the A-pillar bases (upper xi=4 corners, nodes 40/42).
+        setDetailPoint(94, 40, 1f, 40, 0f, -sxv * 0.24f, upY * 0.06f, -szv * 0.24f)
+        setDetailPoint(95, 40, 1f, 40, 0f, -sxv * 0.24f, -upY * 0.10f, -szv * 0.24f)
+        setDetailPoint(96, 40, 1f, 40, 0f, -sxv * 0.24f - hx * 0.16f, upY * 0.06f, -szv * 0.24f - hz * 0.16f)
+        setDetailPoint(97, 40, 1f, 40, 0f, -sxv * 0.24f - hx * 0.16f, -upY * 0.10f, -szv * 0.24f - hz * 0.16f)
+        setDetailPoint(98, 42, 1f, 42, 0f, sxv * 0.24f, upY * 0.06f, szv * 0.24f)
+        setDetailPoint(99, 42, 1f, 42, 0f, sxv * 0.24f, -upY * 0.10f, szv * 0.24f)
+        setDetailPoint(100, 42, 1f, 42, 0f, sxv * 0.24f - hx * 0.16f, upY * 0.06f, szv * 0.24f - hz * 0.16f)
+        setDetailPoint(101, 42, 1f, 42, 0f, sxv * 0.24f - hx * 0.16f, -upY * 0.10f, szv * 0.24f - hz * 0.16f)
 
+        detailOut = detailVerts
         var v = 0
-        // Hood + windshield + roof + rear glass.
+        // Hood + roof (always drawn).
         v = detailQuad(v, 0, 1, 4, 3, 0.85f, 0.32f, 0.05f, hintTopX, hintTopY, hintTopZ)
         v = detailQuad(v, 1, 2, 5, 4, 0.85f, 0.32f, 0.05f, hintTopX, hintTopY, hintTopZ)
-        v = detailQuad(v, 3, 4, 7, 6, 0.05f, 0.12f, 0.20f, hintTopX, hintTopY, hintTopZ)
-        v = detailQuad(v, 4, 5, 8, 7, 0.05f, 0.12f, 0.20f, hintTopX, hintTopY, hintTopZ)
         v = detailQuad(v, 6, 7, 10, 9, 0.78f, 0.26f, 0.04f, hintTopX, hintTopY, hintTopZ)
         v = detailQuad(v, 7, 8, 11, 10, 0.78f, 0.26f, 0.04f, hintTopX, hintTopY, hintTopZ)
-        v = detailQuad(v, 15, 16, 13, 12, 0.05f, 0.12f, 0.20f, hintTopX, hintTopY, hintTopZ)
-        v = detailQuad(v, 16, 17, 14, 13, 0.05f, 0.12f, 0.20f, hintTopX, hintTopY, hintTopZ)
-        // Side windows.
-        v = detailQuad(v, 18, 19, 23, 22, 0.05f, 0.12f, 0.20f, -sxv, 0f, -szv)
-        v = detailQuad(v, 19, 20, 24, 23, 0.05f, 0.12f, 0.20f, -sxv, 0f, -szv)
-        v = detailQuad(v, 20, 21, 25, 24, 0.05f, 0.12f, 0.20f, -sxv, 0f, -szv)
-        v = detailQuad(v, 26, 27, 31, 30, 0.05f, 0.12f, 0.20f, sxv, 0f, szv)
-        v = detailQuad(v, 27, 28, 32, 31, 0.05f, 0.12f, 0.20f, sxv, 0f, szv)
-        v = detailQuad(v, 28, 29, 33, 32, 0.05f, 0.12f, 0.20f, sxv, 0f, szv)
-        // Bumpers.
-        v = detailQuad(v, 34, 35, 38, 37, 0.08f, 0.08f, 0.09f, hx, 0f, hz)
-        v = detailQuad(v, 35, 36, 39, 38, 0.08f, 0.08f, 0.09f, hx, 0f, hz)
-        v = detailQuad(v, 41, 40, 43, 44, 0.08f, 0.08f, 0.09f, -hx, 0f, -hz)
-        v = detailQuad(v, 42, 41, 44, 45, 0.08f, 0.08f, 0.09f, -hx, 0f, -hz)
+        // Glass (separate buffer, hidden in cockpit mode).
+        detailOut = glassVerts
+        var gv = 0
+        gv = detailQuad(gv, 3, 4, 7, 6, 0.05f, 0.12f, 0.20f, hintTopX, hintTopY, hintTopZ)
+        gv = detailQuad(gv, 4, 5, 8, 7, 0.05f, 0.12f, 0.20f, hintTopX, hintTopY, hintTopZ)
+        gv = detailQuad(gv, 15, 16, 13, 12, 0.05f, 0.12f, 0.20f, hintTopX, hintTopY, hintTopZ)
+        gv = detailQuad(gv, 16, 17, 14, 13, 0.05f, 0.12f, 0.20f, hintTopX, hintTopY, hintTopZ)
+        gv = detailQuad(gv, 18, 19, 24, 23, 0.05f, 0.12f, 0.20f, -sxv, 0f, -szv)
+        gv = detailQuad(gv, 19, 20, 25, 24, 0.05f, 0.12f, 0.20f, -sxv, 0f, -szv)
+        gv = detailQuad(gv, 20, 21, 26, 25, 0.05f, 0.12f, 0.20f, -sxv, 0f, -szv)
+        gv = detailQuad(gv, 21, 22, 27, 26, 0.05f, 0.12f, 0.20f, -sxv, 0f, -szv)
+        gv = detailQuad(gv, 28, 29, 34, 33, 0.05f, 0.12f, 0.20f, sxv, 0f, szv)
+        gv = detailQuad(gv, 29, 30, 35, 34, 0.05f, 0.12f, 0.20f, sxv, 0f, szv)
+        gv = detailQuad(gv, 30, 31, 36, 35, 0.05f, 0.12f, 0.20f, sxv, 0f, szv)
+        gv = detailQuad(gv, 31, 32, 37, 36, 0.05f, 0.12f, 0.20f, sxv, 0f, szv)
+        glassVertCount = gv * STRIDE
+        // Back to body details.
+        detailOut = detailVerts
+        // Bumpers (3 segments each).
+        v = detailQuad(v, 38, 39, 43, 42, 0.08f, 0.08f, 0.09f, hx, 0f, hz)
+        v = detailQuad(v, 39, 40, 44, 43, 0.08f, 0.08f, 0.09f, hx, 0f, hz)
+        v = detailQuad(v, 40, 41, 45, 44, 0.08f, 0.08f, 0.09f, hx, 0f, hz)
+        v = detailQuad(v, 47, 46, 50, 51, 0.08f, 0.08f, 0.09f, -hx, 0f, -hz)
+        v = detailQuad(v, 48, 47, 51, 52, 0.08f, 0.08f, 0.09f, -hx, 0f, -hz)
+        v = detailQuad(v, 49, 48, 52, 53, 0.08f, 0.08f, 0.09f, -hx, 0f, -hz)
         // Lights + grille.
-        v = detailQuad(v, 46, 47, 49, 48, 0.95f, 0.90f, 0.55f, hx, 0f, hz)
-        v = detailQuad(v, 51, 50, 52, 53, 0.85f, 0.10f, 0.10f, -hx, 0f, -hz)
-        v = detailQuad(v, 54, 55, 57, 56, 0.10f, 0.10f, 0.11f, hx, 0f, hz)
-        // Side skirts.
-        v = detailQuad(v, 58, 59, 64, 63, 0.10f, 0.10f, 0.11f, -sxv, 0f, -szv)
-        v = detailQuad(v, 59, 60, 65, 64, 0.10f, 0.10f, 0.11f, -sxv, 0f, -szv)
-        v = detailQuad(v, 60, 61, 66, 65, 0.10f, 0.10f, 0.11f, -sxv, 0f, -szv)
-        v = detailQuad(v, 61, 62, 67, 66, 0.10f, 0.10f, 0.11f, -sxv, 0f, -szv)
-        v = detailQuad(v, 69, 68, 73, 74, 0.10f, 0.10f, 0.11f, sxv, 0f, szv)
-        v = detailQuad(v, 70, 69, 74, 75, 0.10f, 0.10f, 0.11f, sxv, 0f, szv)
-        v = detailQuad(v, 71, 70, 75, 76, 0.10f, 0.10f, 0.11f, sxv, 0f, szv)
-        v = detailQuad(v, 72, 71, 76, 77, 0.10f, 0.10f, 0.11f, sxv, 0f, szv)
+        v = detailQuad(v, 54, 55, 57, 56, 0.95f, 0.90f, 0.55f, hx, 0f, hz)
+        v = detailQuad(v, 59, 58, 60, 61, 0.85f, 0.10f, 0.10f, -hx, 0f, -hz)
+        v = detailQuad(v, 62, 63, 65, 64, 0.10f, 0.10f, 0.11f, hx, 0f, hz)
+        // Side skirts (6 segments per flank).
+        v = detailQuad(v, 66, 67, 74, 73, 0.10f, 0.10f, 0.11f, -sxv, 0f, -szv)
+        v = detailQuad(v, 67, 68, 75, 74, 0.10f, 0.10f, 0.11f, -sxv, 0f, -szv)
+        v = detailQuad(v, 68, 69, 76, 75, 0.10f, 0.10f, 0.11f, -sxv, 0f, -szv)
+        v = detailQuad(v, 69, 70, 77, 76, 0.10f, 0.10f, 0.11f, -sxv, 0f, -szv)
+        v = detailQuad(v, 70, 71, 78, 77, 0.10f, 0.10f, 0.11f, -sxv, 0f, -szv)
+        v = detailQuad(v, 71, 72, 79, 78, 0.10f, 0.10f, 0.11f, -sxv, 0f, -szv)
+        v = detailQuad(v, 81, 80, 87, 88, 0.10f, 0.10f, 0.11f, sxv, 0f, szv)
+        v = detailQuad(v, 82, 81, 88, 89, 0.10f, 0.10f, 0.11f, sxv, 0f, szv)
+        v = detailQuad(v, 83, 82, 89, 90, 0.10f, 0.10f, 0.11f, sxv, 0f, szv)
+        v = detailQuad(v, 84, 83, 90, 91, 0.10f, 0.10f, 0.11f, sxv, 0f, szv)
+        v = detailQuad(v, 85, 84, 91, 92, 0.10f, 0.10f, 0.11f, sxv, 0f, szv)
+        v = detailQuad(v, 86, 85, 92, 93, 0.10f, 0.10f, 0.11f, sxv, 0f, szv)
         // Mirrors.
-        v = detailQuad(v, 78, 80, 81, 79, 0.08f, 0.08f, 0.09f, -sxv, 0f, -szv)
-        v = detailQuad(v, 83, 82, 84, 85, 0.08f, 0.08f, 0.09f, sxv, 0f, szv)
+        v = detailQuad(v, 94, 96, 97, 95, 0.08f, 0.08f, 0.09f, -sxv, 0f, -szv)
+        v = detailQuad(v, 99, 98, 100, 101, 0.08f, 0.08f, 0.09f, sxv, 0f, szv)
         detailVertCount = v * STRIDE
     }
 
