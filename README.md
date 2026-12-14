@@ -44,7 +44,8 @@ build on the first try.
   area, so multitouch (pedal + swipe at once) works. Arrows/WASD too.
 - Speedometer and a **Graphics: High/Low** toggle
   (High = filled damage-tinted panels + detail skin +
-  dense grid + edges, Low = wireframe beams + coarse grid).
+  dense grid + edges, Low = plain body panels + coarse grid).
+  No wireframe overlay or node markers are ever drawn.
 - Car panels/beams are tinted by live beam strain and accumulated
   damage (orange → yellow → red) so deformation reads at a glance.
 

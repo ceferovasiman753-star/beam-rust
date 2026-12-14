@@ -88,9 +88,9 @@ class MainActivity : Activity() {
         val mode = (rend.cameraMode + 1) % 3
         rend.applyCameraMode(mode)
         btnCamera.text = when (mode) {
-            0 -> "Camera: Chase"
-            1 -> "Camera: Cockpit"
-            else -> "Camera: Hood"
+            0 -> "CAMERA: CHASE"
+            1 -> "CAMERA: INTERIOR"
+            else -> "CAMERA: HOOD"
         }
         glView.requestRender()
     }

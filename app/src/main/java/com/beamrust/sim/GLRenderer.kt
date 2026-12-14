@@ -45,7 +45,6 @@ class GLRenderer(
     private var vbo = 0
     private var uMvp = -1
     private var uCamPos = -1
-    private var uPointSize = -1
     private var surfaceW = 1
     private var surfaceH = 1
 
@@ -62,7 +61,6 @@ class GLRenderer(
     private var edgeVerts = FloatArray(0)
 
     // Dynamic car/wheel buffers + beam rest-length lookup (built once per surface).
-    private var beamVerts = FloatArray(0)
     private var faceVerts = FloatArray(0)
     private var faceVertCount = 0
     private var wheelVerts = FloatArray(0)
@@ -123,7 +121,6 @@ class GLRenderer(
         program = createProgram()
         uMvp = G.glGetUniformLocation(program, "uMvp")
         uCamPos = G.glGetUniformLocation(program, "uCamPos")
-        uPointSize = G.glGetUniformLocation(program, "uPointSize")
         val buffers = IntArray(1)
         G.glGenBuffers(1, buffers, 0)
         vbo = buffers[0]
@@ -147,7 +144,6 @@ class GLRenderer(
             i++
         }
 
-        beamVerts = FloatArray(sim.beamCount * 2 * STRIDE)
         faceVerts = FloatArray(sim.faceIndexCount * STRIDE)
         wheelVerts = FloatArray(SoftBodySim.WHEEL_COUNT * 2 * WHEEL_SEGMENTS * 3 * STRIDE)
         spokeVerts = FloatArray(SoftBodySim.WHEEL_COUNT * 2 * 2 * STRIDE)
@@ -221,16 +217,17 @@ class GLRenderer(
         G.glUseProgram(program)
         G.glUniformMatrix4fv(uMvp, 1, false, mvp, 0)
         G.glUniform3f(uCamPos, camPos[0], camPos[1], camPos[2])
-        G.glUniform1f(uPointSize, 9f * density)
 
         drawBuffer(groundVerts, G.GL_TRIANGLES)
         drawBuffer(if (highQuality) gridHighVerts else gridLowVerts, G.GL_LINES)
         drawBuffer(sceneVerts, G.GL_TRIANGLES)
         if (highQuality) drawBuffer(edgeVerts, G.GL_LINES)
 
+        // Surfaces only: filled body panels in both quality modes.
+        // No wireframe overlay, no node markers/points anywhere.
+        fillFaceVerts()
+        drawBuffer(faceVerts, G.GL_TRIANGLES, faceVertCount)
         if (highQuality) {
-            fillFaceVerts()
-            drawBuffer(faceVerts, G.GL_TRIANGLES, faceVertCount)
             fillDetailVerts()
             drawBuffer(detailVerts, G.GL_TRIANGLES, detailVertCount)
             // Glass panels are hidden in cockpit mode so the windshield
@@ -239,8 +236,6 @@ class GLRenderer(
                 drawBuffer(glassVerts, G.GL_TRIANGLES, glassVertCount)
             }
         }
-        fillBeamVerts()
-        drawBuffer(beamVerts, G.GL_LINES)
         fillWheelVerts()
         drawBuffer(wheelVerts, G.GL_TRIANGLES)
         drawBuffer(spokeVerts, G.GL_LINES)
@@ -398,23 +393,6 @@ class GLRenderer(
         return s
     }
 
-    private fun fillBeamVerts() {
-        var i = 0
-        var v = 0
-        while (i < sim.beamCount) {
-            val a = sim.beamA[i]
-            val b = sim.beamB[i]
-            val t = (edgeStrain(a, b) / 0.35f).coerceIn(0f, 1f)
-            val r = 0.15f + 0.85f * t
-            val g = 0.15f - 0.10f * t
-            val bl = 0.18f * (1f - t)
-            val ao = a * 3; val bo = b * 3
-            putVert(beamVerts, v, sim.pos[ao], sim.pos[ao + 1], sim.pos[ao + 2], 0f, 0f, 0f, r, g, bl); v++
-            putVert(beamVerts, v, sim.pos[bo], sim.pos[bo + 1], sim.pos[bo + 2], 0f, 0f, 0f, r, g, bl); v++
-            i++
-        }
-    }
-
     private fun fillFaceVerts() {
         var v = 0
         var f = 0
@@ -516,6 +494,33 @@ class GLRenderer(
         var nv = detailTri(v, p0, p1, p2, r, g, b, ox, oy, oz)
         nv = detailTri(nv, p0, p2, p3, r, g, b, ox, oy, oz)
         return nv
+    }
+
+    /** Detail point anchored to a wheel centre (for wheel-arch trim panels). */
+    private fun setWheelDetailPoint(id: Int, wi: Int, fwdOff: Float, upOff: Float, sideOff: Float, upX: Float, upY: Float, upZ: Float) {
+        val wo = wi * 3
+        var fx = sim.wheelForward[wo]
+        var fy = sim.wheelForward[wo + 1]
+        var fz = sim.wheelForward[wo + 2]
+        var sx = sim.wheelSide[wo]
+        var sy = sim.wheelSide[wo + 1]
+        var sz = sim.wheelSide[wo + 2]
+        val fl = sqrt(fx * fx + fy * fy + fz * fz)
+        if (fl > 1e-4f) {
+            fx /= fl; fy /= fl; fz /= fl
+        } else {
+            fx = 1f; fy = 0f; fz = 0f
+        }
+        val sl = sqrt(sx * sx + sy * sy + sz * sz)
+        if (sl > 1e-4f) {
+            sx /= sl; sy /= sl; sz /= sl
+        } else {
+            sx = 0f; sy = 0f; sz = 1f
+        }
+        val o = id * 3
+        detailPos[o] = sim.wheelPos[wo] + fx * fwdOff + upX * upOff + sx * sideOff
+        detailPos[o + 1] = sim.wheelPos[wo + 1] + fy * fwdOff + upY * upOff + sy * sideOff
+        detailPos[o + 2] = sim.wheelPos[wo + 2] + fz * fwdOff + upZ * upOff + sz * sideOff
     }
 
     private fun fillDetailVerts() {
@@ -671,6 +676,20 @@ class GLRenderer(
         setDetailPoint(100, 42, 1f, 42, 0f, sxv * 0.24f - hx * 0.16f, upY * 0.06f, szv * 0.24f - hz * 0.16f)
         setDetailPoint(101, 42, 1f, 42, 0f, sxv * 0.24f - hx * 0.16f, -upY * 0.10f, szv * 0.24f - hz * 0.16f)
 
+        // Wheel-arch trim points (per wheel: outer arc 3 + inner arc 3).
+        var wiArch = 0
+        while (wiArch < SoftBodySim.WHEEL_COUNT) {
+            val outward = if (wiArch == 0 || wiArch == 2) -0.20f else 0.20f
+            val b = 102 + wiArch * 6
+            setWheelDetailPoint(b, wiArch, 0.42f, 0.08f, outward, upX, upY, upZ)
+            setWheelDetailPoint(b + 1, wiArch, 0f, 0.44f, outward, upX, upY, upZ)
+            setWheelDetailPoint(b + 2, wiArch, -0.42f, 0.08f, outward, upX, upY, upZ)
+            setWheelDetailPoint(b + 3, wiArch, 0.34f, 0.06f, outward, upX, upY, upZ)
+            setWheelDetailPoint(b + 4, wiArch, 0f, 0.36f, outward, upX, upY, upZ)
+            setWheelDetailPoint(b + 5, wiArch, -0.34f, 0.06f, outward, upX, upY, upZ)
+            wiArch++
+        }
+
         detailOut = detailVerts
         var v = 0
         // Hood + roof (always drawn).
@@ -723,6 +742,17 @@ class GLRenderer(
         // Mirrors.
         v = detailQuad(v, 94, 96, 97, 95, 0.08f, 0.08f, 0.09f, -sxv, 0f, -szv)
         v = detailQuad(v, 99, 98, 100, 101, 0.08f, 0.08f, 0.09f, sxv, 0f, szv)
+        // Wheel-arch trim bands.
+        var wiArchQ = 0
+        while (wiArchQ < SoftBodySim.WHEEL_COUNT) {
+            val b = 102 + wiArchQ * 6
+            val leftWheel = wiArchQ == 0 || wiArchQ == 2
+            val hintX = if (leftWheel) -sxv else sxv
+            val hintZ = if (leftWheel) -szv else szv
+            v = detailQuad(v, b, b + 1, b + 4, b + 3, 0.07f, 0.07f, 0.08f, hintX, 0f, hintZ)
+            v = detailQuad(v, b + 1, b + 2, b + 5, b + 4, 0.07f, 0.07f, 0.08f, hintX, 0f, hintZ)
+            wiArchQ++
+        }
         detailVertCount = v * STRIDE
     }
 
@@ -1058,7 +1088,6 @@ class GLRenderer(
             layout(location = 1) in vec3 aNormal;
             layout(location = 2) in vec3 aColor;
             uniform mat4 uMvp;
-            uniform float uPointSize;
             out vec3 vWorld;
             out vec3 vNormal;
             out vec3 vColor;
@@ -1067,7 +1096,6 @@ class GLRenderer(
                 vNormal = aNormal;
                 vColor = aColor;
                 gl_Position = uMvp * vec4(aPos, 1.0);
-                gl_PointSize = uPointSize;
             }
         """.trimIndent()
         val fs = """

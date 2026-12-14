@@ -194,12 +194,12 @@ class SoftBodySim {
         // Node order: lower xi*4+zi (xi 0..6 rear->front), then upper
         // 28+xi*3+zi (xi 0..4 rear glass -> windshield).
         val local = FloatArray(NODE_COUNT * 3)
-        val lowerX = floatArrayOf(-2.3f, -1.65f, -1.0f, -0.35f, 0.35f, 1.15f, 1.95f)
-        val lowerHalfZ = floatArrayOf(0.82f, 0.92f, 0.95f, 0.95f, 0.95f, 0.92f, 0.80f)
-        val lowerY = floatArrayOf(1.12f, 1.02f, 1.00f, 1.02f, 1.04f, 1.02f, 0.92f)
-        val upperX = floatArrayOf(-1.9f, -1.0f, -0.1f, 0.7f, 1.35f)
-        val upperHalfZ = floatArrayOf(0.62f, 0.72f, 0.74f, 0.72f, 0.62f)
-        val upperY = floatArrayOf(1.55f, 1.78f, 1.82f, 1.78f, 1.52f)
+        val lowerX = floatArrayOf(-2.35f, -1.7f, -1.02f, -0.35f, 0.35f, 1.2f, 2.05f)
+        val lowerHalfZ = floatArrayOf(0.80f, 0.90f, 0.94f, 0.95f, 0.95f, 0.90f, 0.78f)
+        val lowerY = floatArrayOf(1.10f, 1.00f, 0.98f, 1.00f, 1.02f, 1.00f, 0.88f)
+        val upperX = floatArrayOf(-1.95f, -1.05f, -0.15f, 0.6f, 1.25f)
+        val upperHalfZ = floatArrayOf(0.60f, 0.70f, 0.72f, 0.70f, 0.60f)
+        val upperY = floatArrayOf(1.50f, 1.74f, 1.78f, 1.74f, 1.46f)
         var idx = 0
         for (xi in 0 until LOWER_NX) {
             val half = lowerHalfZ[xi]
@@ -497,6 +497,12 @@ class SoftBodySim {
             val front = wi < 2
             val nodeIdx = wheelAttach[wi]
             val a = nodeIdx * 3
+            // Longitudinal neighbours in the same lower row (nodeIdx +/- 4):
+            // wheel forces are split 50/25/25 across the attach node and its
+            // two neighbours, removing single-node force spikes and the
+            // pitch/roll bouncing they caused.
+            val n1o = a - 12
+            val n2o = a + 12
             val ax = pos[a]; val ay = pos[a + 1]; val az = pos[a + 2]
             val avx = vel[a]; val avy = vel[a + 1]; val avz = vel[a + 2]
 
@@ -565,14 +571,20 @@ class SoftBodySim {
                     val k = maxPlanar / plen
                     px *= k; pz *= k
                 }
-                force[a] += px
-                force[a + 2] += pz
+                force[a] += px * 0.5f
+                force[a + 2] += pz * 0.5f
+                force[n1o] += px * 0.25f
+                force[n1o + 2] += pz * 0.25f
+                force[n2o] += px * 0.25f
+                force[n2o + 2] += pz * 0.25f
             } else {
                 suspPrev[wi] = 0f
                 drivePrev[wi] = 0f
                 latPrev[wi] = 0f
             }
-            force[a + 1] += suspForce
+            force[a + 1] += suspForce * 0.5f
+            force[n1o + 1] += suspForce * 0.25f
+            force[n2o + 1] += suspForce * 0.25f
 
             val wo = wi * 3
             wheelPos[wo] = ax; wheelPos[wo + 1] = wheelY; wheelPos[wo + 2] = az

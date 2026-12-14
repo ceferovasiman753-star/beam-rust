@@ -76,7 +76,7 @@
             android:layout_height="48dp"
             android:layout_marginEnd="8dp"
             android:background="#66000000"
-            android:text="Camera: Chase"
+            android:text="CAMERA: CHASE"
             android:textColor="#FFFFFF"
             android:textSize="12sp"
             android:focusable="false" />
