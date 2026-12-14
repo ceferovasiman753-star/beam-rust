@@ -33,6 +33,14 @@ class GLRenderer(
     @Volatile var highQuality = true
     @Volatile var resetRequested = false
 
+    /** 0 = chase (third person), 1 = cockpit, 2 = hood/bonnet. */
+    @Volatile var cameraMode = 0
+
+    fun setCameraMode(mode: Int) {
+        cameraMode = mode
+        snapCamera = true
+    }
+
     private var program = 0
     private var vbo = 0
     private var uMvp = -1
@@ -59,12 +67,20 @@ class GLRenderer(
     private var pointVerts = FloatArray(0)
     private var wheelVerts = FloatArray(0)
     private var spokeVerts = FloatArray(0)
+    private var detailVerts = FloatArray(0)
+    private var detailVertCount = 0
+    private val detailPos = FloatArray(MAX_DETAIL_POINTS * 3)
     private val beamRestOrig = HashMap<Int, Float>()
+    private val beamIndexByKey = HashMap<Int, Int>()
 
     // Camera.
     private val camPos = FloatArray(3)
     private val camTarget = FloatArray(3)
+    private var camUpX = 0f
+    private var camUpY = 1f
+    private var camUpZ = 0f
     private var snapCamera = true
+    private var steerSmooth = 0f
 
     private var lastFrameNs = 0L
     private var lastSpeed = -1
@@ -72,6 +88,8 @@ class GLRenderer(
     companion object {
         private const val TAG = "BeamRust-GL"
         private const val STRIDE = 9
+        private const val MAX_DETAIL_POINTS = 96
+        private const val MAX_DETAIL_VERTS = 384
         private const val WHEEL_SEGMENTS = 14
         private val WHEEL_STEP = (2.0 * Math.PI / WHEEL_SEGMENTS).toFloat()
     }
@@ -100,6 +118,7 @@ class GLRenderer(
         edgeVerts = buildEdges()
 
         beamRestOrig.clear()
+        beamIndexByKey.clear()
         var i = 0
         while (i < sim.beamCount) {
             val a = sim.beamA[i]
@@ -107,6 +126,7 @@ class GLRenderer(
             val lo = if (a < b) a else b
             val hi = if (a < b) b else a
             beamRestOrig[lo * 100000 + hi] = sim.beamRestOrig[i]
+            beamIndexByKey[lo * 100000 + hi] = i
             i++
         }
 
@@ -115,6 +135,7 @@ class GLRenderer(
         pointVerts = FloatArray(SoftBodySim.NODE_COUNT * STRIDE)
         wheelVerts = FloatArray(SoftBodySim.WHEEL_COUNT * 2 * WHEEL_SEGMENTS * 3 * STRIDE)
         spokeVerts = FloatArray(SoftBodySim.WHEEL_COUNT * 2 * 2 * STRIDE)
+        detailVerts = FloatArray(MAX_DETAIL_VERTS * STRIDE)
 
         camPos[0] = -22f; camPos[1] = 5.2f; camPos[2] = 0f
         camTarget[0] = -9f; camTarget[1] = 1.4f; camTarget[2] = 0f
@@ -149,10 +170,14 @@ class GLRenderer(
 
         val throttle = if (input.gas) 1f else 0f
         val brake = if (input.brake) 1f else 0f
-        var steer = 0f
-        if (input.left) steer += 1f
-        if (input.right) steer -= 1f
-        sim.setInput(throttle, brake, steer)
+        var steerTarget = input.steerAxis
+        if (input.left) steerTarget += 1f
+        if (input.right) steerTarget -= 1f
+        steerTarget = steerTarget.coerceIn(-1f, 1f)
+        // Smooth the wheel: swipe release (and button taps) centre gradually.
+        val steerK = (1.0 - exp(-12.0 * dt.toDouble())).toFloat()
+        steerSmooth += (steerTarget - steerSmooth) * steerK
+        sim.setInput(throttle, brake, steerSmooth)
         sim.step(dt)
 
         val kmh = abs(sim.forwardSpeed * 3.6f).roundToInt()
@@ -162,12 +187,15 @@ class GLRenderer(
         }
 
         updateCamera(dt)
-        Matrix.perspectiveM(proj, 0, 60f, surfaceW.toFloat() / surfaceH.toFloat(), 0.1f, 400f)
+        var fov = 60f
+        if (cameraMode == 1) fov = 62f
+        if (cameraMode == 2) fov = 68f
+        Matrix.perspectiveM(proj, 0, fov, surfaceW.toFloat() / surfaceH.toFloat(), 0.1f, 400f)
         Matrix.setLookAtM(
             view, 0,
             camPos[0], camPos[1], camPos[2],
             camTarget[0], camTarget[1], camTarget[2],
-            0f, 1f, 0f
+            camUpX, camUpY, camUpZ
         )
         Matrix.multiplyMM(mvp, 0, proj, 0, view, 0)
 
@@ -185,6 +213,8 @@ class GLRenderer(
         if (highQuality) {
             fillFaceVerts()
             drawBuffer(faceVerts, G.GL_TRIANGLES)
+            fillDetailVerts()
+            drawBuffer(detailVerts, G.GL_TRIANGLES, detailVertCount)
         }
         fillBeamVerts()
         drawBuffer(beamVerts, G.GL_LINES)
@@ -202,12 +232,92 @@ class GLRenderer(
     private fun updateCamera(dt: Float) {
         val hx = sim.heading[0]
         val hz = sim.heading[2]
-        val desiredX = sim.centerX - hx * 10f
-        val desiredY = sim.centerY + 4.2f
-        val desiredZ = sim.centerZ - hz * 10f
-        val targetX = sim.centerX + hx * 3f
-        val targetY = sim.centerY + 0.7f
-        val targetZ = sim.centerZ + hz * 3f
+        val sxv = sim.side[0]
+        val szv = sim.side[2]
+
+        // Car up = (upper row average) - (lower row average), normalised.
+        var upX = 0f
+        var upY = 1f
+        var upZ = 0f
+        var lux = 0f
+        var luy = 0f
+        var luz = 0f
+        var i = 0
+            while (i < 15) {
+                lux += sim.pos[i * 3]; luy += sim.pos[i * 3 + 1]; luz += sim.pos[i * 3 + 2]
+                i++
+            }
+            var uux = 0f
+            var uuy = 0f
+            var uuz = 0f
+            i = 15
+            while (i < SoftBodySim.NODE_COUNT) {
+                uux += sim.pos[i * 3]; uuy += sim.pos[i * 3 + 1]; uuz += sim.pos[i * 3 + 2]
+                i++
+            }
+            var dx = uux / 12f - lux / 15f
+            var dy = uuy / 12f - luy / 15f
+            var dz = uuz / 12f - luz / 15f
+            val len = sqrt(dx * dx + dy * dy + dz * dz)
+            if (len > 1e-4f) {
+                dx /= len; dy /= len; dz /= len
+                upX = dx; upY = dy; upZ = dz
+            }
+        val speedAbs = abs(sim.forwardSpeed)
+        var desiredX: Float
+        var desiredY: Float
+        var desiredZ: Float
+        var targetX: Float
+        var targetY: Float
+        var targetZ: Float
+        var smoothPos = 4.0
+        var smoothTarget = 9.0
+
+        if (cameraMode == 1) {
+            // Cockpit: just behind the windshield header (upper front nodes
+            // 24,25,26). Follows roof deformation directly, plus a small
+            // shake proportional to the last impact strength.
+            val fx = (sim.pos[72] + sim.pos[75] + sim.pos[78]) / 3f
+            val fy = (sim.pos[73] + sim.pos[76] + sim.pos[79]) / 3f
+            val fz = (sim.pos[74] + sim.pos[77] + sim.pos[80]) / 3f
+            val shake = sim.impactShake
+            val shakeY = sin(sim.simTime * 37f).toDouble().toFloat() * shake * 0.045f
+            val shakeS = cos(sim.simTime * 43f).toDouble().toFloat() * shake * 0.03f
+            desiredX = fx - hx * 0.55f + sxv * shakeS
+            desiredY = fy - upY * 0.02f + shakeY
+            desiredZ = fz - hz * 0.55f + szv * shakeS
+            targetX = desiredX + hx * 10f - upX * 0.25f
+            targetY = desiredY - upY * 0.25f
+            targetZ = desiredZ + hz * 10f - upZ * 0.25f
+            camUpX = upX; camUpY = upY; camUpZ = upZ
+            smoothPos = 30.0
+            smoothTarget = 30.0
+        } else if (cameraMode == 2) {
+            // Hood cam: low over the front lower row (nodes 12,13,14).
+            val fx = (sim.pos[36] + sim.pos[39] + sim.pos[42]) / 3f
+            val fy = (sim.pos[37] + sim.pos[40] + sim.pos[43]) / 3f
+            val fz = (sim.pos[38] + sim.pos[41] + sim.pos[44]) / 3f
+            desiredX = fx + hx * 0.85f + upX * 0.55f
+            desiredY = fy + upY * 0.55f
+            desiredZ = fz + hz * 0.85f + upZ * 0.55f
+            targetX = desiredX + hx * 12f - upX * 0.35f
+            targetY = desiredY - upY * 0.35f
+            targetZ = desiredZ + hz * 12f - upZ * 0.35f
+            camUpX = upX; camUpY = upY; camUpZ = upZ
+            smoothPos = 25.0
+            smoothTarget = 25.0
+        } else {
+            // Chase cam: behind/above, pulls back and rises with speed.
+            val dist = (10f + speedAbs * 0.10f).coerceAtMost(13f)
+            val height = 4.0f + speedAbs * 0.03f
+            desiredX = sim.centerX - hx * dist
+            desiredY = sim.centerY + height
+            desiredZ = sim.centerZ - hz * dist
+            targetX = sim.centerX + hx * 3f
+            targetY = sim.centerY + 0.7f
+            targetZ = sim.centerZ + hz * 3f
+            camUpX = 0f; camUpY = 1f; camUpZ = 0f
+        }
 
         if (snapCamera) {
             camPos[0] = desiredX; camPos[1] = desiredY; camPos[2] = desiredZ
@@ -215,8 +325,8 @@ class GLRenderer(
             snapCamera = false
             return
         }
-        val kp = (1.0 - exp(-4.0 * dt.toDouble())).toFloat()
-        val kt = (1.0 - exp(-9.0 * dt.toDouble())).toFloat()
+        val kp = (1.0 - exp(-smoothPos * dt.toDouble())).toFloat()
+        val kt = (1.0 - exp(-smoothTarget * dt.toDouble())).toFloat()
         camPos[0] += (desiredX - camPos[0]) * kp
         camPos[1] += (desiredY - camPos[1]) * kp
         camPos[2] += (desiredZ - camPos[2]) * kp
@@ -238,14 +348,23 @@ class GLRenderer(
     private fun edgeStrain(a: Int, b: Int): Float {
         val lo = if (a < b) a else b
         val hi = if (a < b) b else a
-        val rest = beamRestOrig[lo * 100000 + hi] ?: return 0f
+        val key = lo * 100000 + hi
+        val rest = beamRestOrig[key] ?: return 0f
         if (rest <= 1e-5f) return 0f
         val ao = a * 3; val bo = b * 3
         val dx = sim.pos[ao] - sim.pos[bo]
         val dy = sim.pos[ao + 1] - sim.pos[bo + 1]
         val dz = sim.pos[ao + 2] - sim.pos[bo + 2]
         val len = sqrt(dx * dx + dy * dy + dz * dz)
-        return abs(len - rest) / rest
+        var s = abs(len - rest) / rest
+        // Permanent yielding stays visibly "damaged" even after the
+        // lattice settles onto its crept rest lengths.
+        val bi = beamIndexByKey[key] ?: -1
+        if (bi >= 0) {
+            val dmgStrain = sim.beamDamage[bi] * 0.4f
+            if (dmgStrain > s) s = dmgStrain
+        }
+        return s
     }
 
     private fun fillBeamVerts() {
@@ -268,6 +387,7 @@ class GLRenderer(
     private fun fillFaceVerts() {
         var v = 0
         var f = 0
+        var tri = 0
         val count = sim.faceIndexCount
         while (f < count) {
             val a = sim.faceIndices[f]
@@ -292,13 +412,26 @@ class GLRenderer(
             val s3 = edgeStrain(c, a)
             if (s3 > s) s = s3
             val t = (s / 0.35f).coerceIn(0f, 1f)
-            val r = 0.85f + 0.15f * t
-            val g = 0.32f - 0.27f * t
-            val bl = 0.05f * (1f - t)
+            // Base colour by zone (face order fixed in SoftBodySim.buildCar):
+            // tris 0-15 floor, 16-27 roof, 28-35 windshield/rear glass, 36+ sides.
+            var br = 0.85f
+            var bg = 0.32f
+            var bb = 0.05f
+            if (tri < 16) {
+                br = 0.13f; bg = 0.13f; bb = 0.15f
+            } else if (tri < 28) {
+                br = 0.78f; bg = 0.26f; bb = 0.04f
+            } else if (tri < 36) {
+                br = 0.06f; bg = 0.13f; bb = 0.20f
+            }
+            val r = br + (1f - br) * t
+            val g = bg + (0.05f - bg) * t
+            val bl = bb + (0.02f - bb) * t
             putVert(faceVerts, v, ax, ay, az, nx, ny, nz, r, g, bl); v++
             putVert(faceVerts, v, sim.pos[bo], sim.pos[bo + 1], sim.pos[bo + 2], nx, ny, nz, r, g, bl); v++
             putVert(faceVerts, v, sim.pos[co], sim.pos[co + 1], sim.pos[co + 2], nx, ny, nz, r, g, bl); v++
             f += 3
+            tri++
         }
     }
 
@@ -309,6 +442,230 @@ class GLRenderer(
             putVert(pointVerts, i, sim.pos[o], sim.pos[o + 1], sim.pos[o + 2], 0f, 0f, 0f, 1f, 1f, 1f)
             i++
         }
+    }
+
+    // ------------------------------------------------------------------ car detail panels
+    // Extra recognisable-car panels (hood, glass, roof, bumpers, lights,
+    // skirts, mirrors). Every vertex is a blend of live physics nodes, so
+    // the detail skin dents and twists exactly with the soft-body lattice.
+    // All scratch/detail buffers are preallocated: zero allocation per frame.
+
+    private fun setDetailPoint(id: Int, n0: Int, w0: Float, n1: Int, w1: Float, ox: Float, oy: Float, oz: Float) {
+        val o = id * 3
+        val a = n0 * 3
+        val b = n1 * 3
+        detailPos[o] = sim.pos[a] * w0 + sim.pos[b] * w1 + ox
+        detailPos[o + 1] = sim.pos[a + 1] * w0 + sim.pos[b + 1] * w1 + oy
+        detailPos[o + 2] = sim.pos[a + 2] * w0 + sim.pos[b + 2] * w1 + oz
+    }
+
+    private fun detailTri(v: Int, p0: Int, p1: Int, p2: Int, r: Float, g: Float, b: Float, ox: Float, oy: Float, oz: Float): Int {
+        if (v + 3 > MAX_DETAIL_VERTS) return v
+        val a = p0 * 3
+        val bb = p1 * 3
+        val c = p2 * 3
+        val ax = detailPos[a]; val ay = detailPos[a + 1]; val az = detailPos[a + 2]
+        val abx = detailPos[bb] - ax; val aby = detailPos[bb + 1] - ay; val abz = detailPos[bb + 2] - az
+        val acx = detailPos[c] - ax; val acy = detailPos[c + 1] - ay; val acz = detailPos[c + 2] - az
+        var nx = aby * acz - abz * acy
+        var ny = abz * acx - abx * acz
+        var nz = abx * acy - aby * acx
+        val nl = sqrt(nx * nx + ny * ny + nz * nz)
+        if (nl > 1e-6f) {
+            nx /= nl; ny /= nl; nz /= nl
+        } else {
+            nx = 0f; ny = 1f; nz = 0f
+        }
+        val off = 0.025f
+        val oxOff = ox * off; val oyOff = oy * off; val ozOff = oz * off
+        putVert(detailVerts, v, ax + oxOff, ay + oyOff, az + ozOff, nx, ny, nz, r, g, b)
+        putVert(detailVerts, v + 1, detailPos[bb] + oxOff, detailPos[bb + 1] + oyOff, detailPos[bb + 2] + ozOff, nx, ny, nz, r, g, b)
+        putVert(detailVerts, v + 2, detailPos[c] + oxOff, detailPos[c + 1] + oyOff, detailPos[c + 2] + ozOff, nx, ny, nz, r, g, b)
+        return v + 3
+    }
+
+    private fun detailQuad(v: Int, p0: Int, p1: Int, p2: Int, p3: Int, r: Float, g: Float, b: Float, ox: Float, oy: Float, oz: Float): Int {
+        var nv = detailTri(v, p0, p1, p2, r, g, b, ox, oy, oz)
+        nv = detailTri(nv, p0, p2, p3, r, g, b, ox, oy, oz)
+        return nv
+    }
+
+    private fun fillDetailVerts() {
+        val hx = sim.heading[0]
+        val hz = sim.heading[2]
+        val sxv = sim.side[0]
+        val szv = sim.side[2]
+
+        // Body up from lower/upper row averages.
+        var upX = 0f
+        var upY = 1f
+        var upZ = 0f
+        var lux = 0f
+        var luy = 0f
+        var luz = 0f
+        var i = 0
+            while (i < 15) {
+                lux += sim.pos[i * 3]; luy += sim.pos[i * 3 + 1]; luz += sim.pos[i * 3 + 2]
+                i++
+            }
+            var uux = 0f
+            var uuy = 0f
+            var uuz = 0f
+            i = 15
+            while (i < SoftBodySim.NODE_COUNT) {
+                uux += sim.pos[i * 3]; uuy += sim.pos[i * 3 + 1]; uuz += sim.pos[i * 3 + 2]
+                i++
+            }
+            var dx = uux / 12f - lux / 15f
+            var dy = uuy / 12f - luy / 15f
+            var dz = uuz / 12f - luz / 15f
+            val len = sqrt(dx * dx + dy * dy + dz * dz)
+            if (len > 1e-4f) {
+                dx /= len; dy /= len; dz /= len
+                upX = dx; upY = dy; upZ = dz
+            }
+        val hintTopX = hx * 0.35f + upX * 0.9f
+        val hintTopY = upY * 0.9f
+        val hintTopZ = hz * 0.35f + upZ * 0.9f
+
+        // Hood (front lower row -> windshield base blends).
+        setDetailPoint(0, 12, 1f, 12, 0f, 0f, upY * 0.02f, 0f)
+        setDetailPoint(1, 13, 1f, 13, 0f, 0f, upY * 0.02f, 0f)
+        setDetailPoint(2, 14, 1f, 14, 0f, 0f, upY * 0.02f, 0f)
+        setDetailPoint(3, 9, 0.55f, 24, 0.45f, 0f, upY * 0.02f, 0f)
+        setDetailPoint(4, 10, 0.55f, 25, 0.45f, 0f, upY * 0.02f, 0f)
+        setDetailPoint(5, 11, 0.55f, 26, 0.45f, 0f, upY * 0.02f, 0f)
+        // Windshield top edge = upper front row.
+        setDetailPoint(6, 24, 1f, 24, 0f, 0f, 0f, 0f)
+        setDetailPoint(7, 25, 1f, 25, 0f, 0f, 0f, 0f)
+        setDetailPoint(8, 26, 1f, 26, 0f, 0f, 0f, 0f)
+        // Roof mid row.
+        setDetailPoint(9, 21, 1f, 21, 0f, 0f, 0f, 0f)
+        setDetailPoint(10, 22, 1f, 22, 0f, 0f, 0f, 0f)
+        setDetailPoint(11, 23, 1f, 23, 0f, 0f, 0f, 0f)
+        // Rear glass base/top.
+        setDetailPoint(12, 15, 0.45f, 3, 0.55f, 0f, upY * 0.02f, 0f)
+        setDetailPoint(13, 16, 0.45f, 4, 0.55f, 0f, upY * 0.02f, 0f)
+        setDetailPoint(14, 17, 0.45f, 5, 0.55f, 0f, upY * 0.02f, 0f)
+        setDetailPoint(15, 15, 1f, 15, 0f, 0f, 0f, 0f)
+        setDetailPoint(16, 16, 1f, 16, 0f, 0f, 0f, 0f)
+        setDetailPoint(17, 17, 1f, 17, 0f, 0f, 0f, 0f)
+        // Side windows: top edge (cabin side row) + mid blends to lower side row.
+        setDetailPoint(18, 15, 1f, 15, 0f, 0f, 0f, 0f)
+        setDetailPoint(19, 18, 1f, 18, 0f, 0f, 0f, 0f)
+        setDetailPoint(20, 21, 1f, 21, 0f, 0f, 0f, 0f)
+        setDetailPoint(21, 24, 1f, 24, 0f, 0f, 0f, 0f)
+        setDetailPoint(22, 15, 0.5f, 3, 0.5f, 0f, 0f, 0f)
+        setDetailPoint(23, 18, 0.5f, 6, 0.5f, 0f, 0f, 0f)
+        setDetailPoint(24, 21, 0.5f, 9, 0.5f, 0f, 0f, 0f)
+        setDetailPoint(25, 24, 0.5f, 12, 0.5f, 0f, 0f, 0f)
+        setDetailPoint(26, 17, 1f, 17, 0f, 0f, 0f, 0f)
+        setDetailPoint(27, 20, 1f, 20, 0f, 0f, 0f, 0f)
+        setDetailPoint(28, 23, 1f, 23, 0f, 0f, 0f, 0f)
+        setDetailPoint(29, 26, 1f, 26, 0f, 0f, 0f, 0f)
+        setDetailPoint(30, 17, 0.5f, 5, 0.5f, 0f, 0f, 0f)
+        setDetailPoint(31, 20, 0.5f, 8, 0.5f, 0f, 0f, 0f)
+        setDetailPoint(32, 23, 0.5f, 11, 0.5f, 0f, 0f, 0f)
+        setDetailPoint(33, 26, 0.5f, 14, 0.5f, 0f, 0f, 0f)
+        // Front bumper (protrudes along heading).
+        setDetailPoint(34, 12, 1f, 12, 0f, hx * 0.20f, 0f, hz * 0.20f)
+        setDetailPoint(35, 13, 1f, 13, 0f, hx * 0.20f, 0f, hz * 0.20f)
+        setDetailPoint(36, 14, 1f, 14, 0f, hx * 0.20f, 0f, hz * 0.20f)
+        setDetailPoint(37, 12, 1f, 12, 0f, hx * 0.24f, -upY * 0.30f, hz * 0.24f)
+        setDetailPoint(38, 13, 1f, 13, 0f, hx * 0.24f, -upY * 0.30f, hz * 0.24f)
+        setDetailPoint(39, 14, 1f, 14, 0f, hx * 0.24f, -upY * 0.30f, hz * 0.24f)
+        // Rear bumper.
+        setDetailPoint(40, 0, 1f, 0, 0f, -hx * 0.20f, 0f, -hz * 0.20f)
+        setDetailPoint(41, 1, 1f, 1, 0f, -hx * 0.20f, 0f, -hz * 0.20f)
+        setDetailPoint(42, 2, 1f, 2, 0f, -hx * 0.20f, 0f, -hz * 0.20f)
+        setDetailPoint(43, 0, 1f, 0, 0f, -hx * 0.24f, -upY * 0.30f, -hz * 0.24f)
+        setDetailPoint(44, 1, 1f, 1, 0f, -hx * 0.24f, -upY * 0.30f, -hz * 0.24f)
+        setDetailPoint(45, 2, 1f, 2, 0f, -hx * 0.24f, -upY * 0.30f, -hz * 0.24f)
+        // Headlights.
+        setDetailPoint(46, 12, 0.7f, 13, 0.3f, hx * 0.23f, upY * 0.02f, hz * 0.23f)
+        setDetailPoint(47, 14, 0.7f, 13, 0.3f, hx * 0.23f, upY * 0.02f, hz * 0.23f)
+        setDetailPoint(48, 12, 0.7f, 13, 0.3f, hx * 0.24f, -upY * 0.14f, hz * 0.24f)
+        setDetailPoint(49, 14, 0.7f, 13, 0.3f, hx * 0.24f, -upY * 0.14f, hz * 0.24f)
+        // Taillights.
+        setDetailPoint(50, 0, 0.7f, 1, 0.3f, -hx * 0.23f, upY * 0.02f, -hz * 0.23f)
+        setDetailPoint(51, 2, 0.7f, 1, 0.3f, -hx * 0.23f, upY * 0.02f, -hz * 0.23f)
+        setDetailPoint(52, 0, 0.7f, 1, 0.3f, -hx * 0.24f, -upY * 0.14f, -hz * 0.24f)
+        setDetailPoint(53, 2, 0.7f, 1, 0.3f, -hx * 0.24f, -upY * 0.14f, -hz * 0.24f)
+        // Grille.
+        setDetailPoint(54, 12, 0.35f, 13, 0.65f, hx * 0.24f, 0f, hz * 0.24f)
+        setDetailPoint(55, 14, 0.35f, 13, 0.65f, hx * 0.24f, 0f, hz * 0.24f)
+        setDetailPoint(56, 12, 0.35f, 13, 0.65f, hx * 0.25f, -upY * 0.16f, hz * 0.25f)
+        setDetailPoint(57, 14, 0.35f, 13, 0.65f, hx * 0.25f, -upY * 0.16f, hz * 0.25f)
+        // Side skirts (left = -side, right = +side).
+        setDetailPoint(58, 0, 1f, 0, 0f, -sxv * 0.05f, 0f, -szv * 0.05f)
+        setDetailPoint(59, 3, 1f, 3, 0f, -sxv * 0.05f, 0f, -szv * 0.05f)
+        setDetailPoint(60, 6, 1f, 6, 0f, -sxv * 0.05f, 0f, -szv * 0.05f)
+        setDetailPoint(61, 9, 1f, 9, 0f, -sxv * 0.05f, 0f, -szv * 0.05f)
+        setDetailPoint(62, 12, 1f, 12, 0f, -sxv * 0.05f, 0f, -szv * 0.05f)
+        setDetailPoint(63, 0, 1f, 0, 0f, -sxv * 0.06f, -upY * 0.28f, -szv * 0.06f)
+        setDetailPoint(64, 3, 1f, 3, 0f, -sxv * 0.06f, -upY * 0.28f, -szv * 0.06f)
+        setDetailPoint(65, 6, 1f, 6, 0f, -sxv * 0.06f, -upY * 0.28f, -szv * 0.06f)
+        setDetailPoint(66, 9, 1f, 9, 0f, -sxv * 0.06f, -upY * 0.28f, -szv * 0.06f)
+        setDetailPoint(67, 12, 1f, 12, 0f, -sxv * 0.06f, -upY * 0.28f, -szv * 0.06f)
+        setDetailPoint(68, 2, 1f, 2, 0f, sxv * 0.05f, 0f, szv * 0.05f)
+        setDetailPoint(69, 5, 1f, 5, 0f, sxv * 0.05f, 0f, szv * 0.05f)
+        setDetailPoint(70, 8, 1f, 8, 0f, sxv * 0.05f, 0f, szv * 0.05f)
+        setDetailPoint(71, 11, 1f, 11, 0f, sxv * 0.05f, 0f, szv * 0.05f)
+        setDetailPoint(72, 14, 1f, 14, 0f, sxv * 0.05f, 0f, szv * 0.05f)
+        setDetailPoint(73, 2, 1f, 2, 0f, sxv * 0.06f, -upY * 0.28f, szv * 0.06f)
+        setDetailPoint(74, 5, 1f, 5, 0f, sxv * 0.06f, -upY * 0.28f, szv * 0.06f)
+        setDetailPoint(75, 8, 1f, 8, 0f, sxv * 0.06f, -upY * 0.28f, szv * 0.06f)
+        setDetailPoint(76, 11, 1f, 11, 0f, sxv * 0.06f, -upY * 0.28f, szv * 0.06f)
+        setDetailPoint(77, 14, 1f, 14, 0f, sxv * 0.06f, -upY * 0.28f, szv * 0.06f)
+        // Mirrors at the upper front corners.
+        setDetailPoint(78, 24, 1f, 24, 0f, -sxv * 0.24f, upY * 0.06f, -szv * 0.24f)
+        setDetailPoint(79, 24, 1f, 24, 0f, -sxv * 0.24f, -upY * 0.10f, -szv * 0.24f)
+        setDetailPoint(80, 24, 1f, 24, 0f, -sxv * 0.24f - hx * 0.16f, upY * 0.06f, -szv * 0.24f - hz * 0.16f)
+        setDetailPoint(81, 24, 1f, 24, 0f, -sxv * 0.24f - hx * 0.16f, -upY * 0.10f, -szv * 0.24f - hz * 0.16f)
+        setDetailPoint(82, 26, 1f, 26, 0f, sxv * 0.24f, upY * 0.06f, szv * 0.24f)
+        setDetailPoint(83, 26, 1f, 26, 0f, sxv * 0.24f, -upY * 0.10f, szv * 0.24f)
+        setDetailPoint(84, 26, 1f, 26, 0f, sxv * 0.24f - hx * 0.16f, upY * 0.06f, szv * 0.24f - hz * 0.16f)
+        setDetailPoint(85, 26, 1f, 26, 0f, sxv * 0.24f - hx * 0.16f, -upY * 0.10f, szv * 0.24f - hz * 0.16f)
+
+        var v = 0
+        // Hood + windshield + roof + rear glass.
+        v = detailQuad(v, 0, 1, 4, 3, 0.85f, 0.32f, 0.05f, hintTopX, hintTopY, hintTopZ)
+        v = detailQuad(v, 1, 2, 5, 4, 0.85f, 0.32f, 0.05f, hintTopX, hintTopY, hintTopZ)
+        v = detailQuad(v, 3, 4, 7, 6, 0.05f, 0.12f, 0.20f, hintTopX, hintTopY, hintTopZ)
+        v = detailQuad(v, 4, 5, 8, 7, 0.05f, 0.12f, 0.20f, hintTopX, hintTopY, hintTopZ)
+        v = detailQuad(v, 6, 7, 10, 9, 0.78f, 0.26f, 0.04f, hintTopX, hintTopY, hintTopZ)
+        v = detailQuad(v, 7, 8, 11, 10, 0.78f, 0.26f, 0.04f, hintTopX, hintTopY, hintTopZ)
+        v = detailQuad(v, 15, 16, 13, 12, 0.05f, 0.12f, 0.20f, hintTopX, hintTopY, hintTopZ)
+        v = detailQuad(v, 16, 17, 14, 13, 0.05f, 0.12f, 0.20f, hintTopX, hintTopY, hintTopZ)
+        // Side windows.
+        v = detailQuad(v, 18, 19, 23, 22, 0.05f, 0.12f, 0.20f, -sxv, 0f, -szv)
+        v = detailQuad(v, 19, 20, 24, 23, 0.05f, 0.12f, 0.20f, -sxv, 0f, -szv)
+        v = detailQuad(v, 20, 21, 25, 24, 0.05f, 0.12f, 0.20f, -sxv, 0f, -szv)
+        v = detailQuad(v, 26, 27, 31, 30, 0.05f, 0.12f, 0.20f, sxv, 0f, szv)
+        v = detailQuad(v, 27, 28, 32, 31, 0.05f, 0.12f, 0.20f, sxv, 0f, szv)
+        v = detailQuad(v, 28, 29, 33, 32, 0.05f, 0.12f, 0.20f, sxv, 0f, szv)
+        // Bumpers.
+        v = detailQuad(v, 34, 35, 38, 37, 0.08f, 0.08f, 0.09f, hx, 0f, hz)
+        v = detailQuad(v, 35, 36, 39, 38, 0.08f, 0.08f, 0.09f, hx, 0f, hz)
+        v = detailQuad(v, 41, 40, 43, 44, 0.08f, 0.08f, 0.09f, -hx, 0f, -hz)
+        v = detailQuad(v, 42, 41, 44, 45, 0.08f, 0.08f, 0.09f, -hx, 0f, -hz)
+        // Lights + grille.
+        v = detailQuad(v, 46, 47, 49, 48, 0.95f, 0.90f, 0.55f, hx, 0f, hz)
+        v = detailQuad(v, 51, 50, 52, 53, 0.85f, 0.10f, 0.10f, -hx, 0f, -hz)
+        v = detailQuad(v, 54, 55, 57, 56, 0.10f, 0.10f, 0.11f, hx, 0f, hz)
+        // Side skirts.
+        v = detailQuad(v, 58, 59, 64, 63, 0.10f, 0.10f, 0.11f, -sxv, 0f, -szv)
+        v = detailQuad(v, 59, 60, 65, 64, 0.10f, 0.10f, 0.11f, -sxv, 0f, -szv)
+        v = detailQuad(v, 60, 61, 66, 65, 0.10f, 0.10f, 0.11f, -sxv, 0f, -szv)
+        v = detailQuad(v, 61, 62, 67, 66, 0.10f, 0.10f, 0.11f, -sxv, 0f, -szv)
+        v = detailQuad(v, 69, 68, 73, 74, 0.10f, 0.10f, 0.11f, sxv, 0f, szv)
+        v = detailQuad(v, 70, 69, 74, 75, 0.10f, 0.10f, 0.11f, sxv, 0f, szv)
+        v = detailQuad(v, 71, 70, 75, 76, 0.10f, 0.10f, 0.11f, sxv, 0f, szv)
+        v = detailQuad(v, 72, 71, 76, 77, 0.10f, 0.10f, 0.11f, sxv, 0f, szv)
+        // Mirrors.
+        v = detailQuad(v, 78, 80, 81, 79, 0.08f, 0.08f, 0.09f, -sxv, 0f, -szv)
+        v = detailQuad(v, 83, 82, 84, 85, 0.08f, 0.08f, 0.09f, sxv, 0f, szv)
+        detailVertCount = v * STRIDE
     }
 
     private fun fillWheelVerts() {
@@ -380,8 +737,7 @@ class GLRenderer(
         }
     }
 
-    private fun drawBuffer(data: FloatArray, mode: Int) {
-        val floats = data.size
+    private fun drawBuffer(data: FloatArray, mode: Int, floats: Int = data.size) {
         if (floats <= 0) return
         if (floats * 4 > byteBuffer.capacity()) {
             byteBuffer = ByteBuffer.allocateDirect(floats * 4).order(ByteOrder.nativeOrder())
@@ -462,6 +818,78 @@ class GLRenderer(
                 floatArrayOf(x + 2f, 0f, 0.18f), floatArrayOf(x, 0f, 0.18f)
             ), 0.85f, 0.85f, 0.80f)
             x += 4f
+        }
+
+        // Red/white lane edge stripes (speed cue along the driving lane).
+        var sxStripe = -34f
+        var stripeIdx = 0
+        while (sxStripe < 44f) {
+            val red = stripeIdx % 2 == 0
+            val cr = if (red) 0.85f else 0.90f
+            val cg = if (red) 0.15f else 0.90f
+            val cb = if (red) 0.15f else 0.90f
+            addQuad(out, arrayOf(
+                floatArrayOf(sxStripe, 0.002f, 4.5f), floatArrayOf(sxStripe + 2f, 0.002f, 4.5f),
+                floatArrayOf(sxStripe + 2f, 0.002f, 4.9f), floatArrayOf(sxStripe, 0.002f, 4.9f)
+            ), cr, cg, cb)
+            addQuad(out, arrayOf(
+                floatArrayOf(sxStripe, 0.002f, -4.9f), floatArrayOf(sxStripe + 2f, 0.002f, -4.9f),
+                floatArrayOf(sxStripe + 2f, 0.002f, -4.5f), floatArrayOf(sxStripe, 0.002f, -4.5f)
+            ), cr, cg, cb)
+            sxStripe += 4f
+            stripeIdx++
+        }
+
+        // Chequered start pad under the spawn point.
+        for (ix in 0 until 4) {
+            for (iz in 0 until 8) {
+                val dark = (ix + iz) % 2 == 0
+                val shade = if (dark) 0.08f else 0.92f
+                val x0 = -15f + ix.toFloat()
+                val z0 = -4f + iz.toFloat()
+                addQuad(out, arrayOf(
+                    floatArrayOf(x0, 0.003f, z0), floatArrayOf(x0 + 1f, 0.003f, z0),
+                    floatArrayOf(x0 + 1f, 0.003f, z0 + 1f), floatArrayOf(x0, 0.003f, z0 + 1f)
+                ), shade, shade, shade)
+            }
+        }
+
+        // Landing-zone stripes after the ramp.
+        var lx = 17f
+        var landIdx = 0
+        while (lx < 24f) {
+            val orange = landIdx % 2 == 0
+            val cr2 = if (orange) 0.85f else 0.25f
+            val cg2 = if (orange) 0.45f else 0.25f
+            val cb2 = if (orange) 0.10f else 0.27f
+            addQuad(out, arrayOf(
+                floatArrayOf(lx, 0.002f, -4f), floatArrayOf(lx + 1f, 0.002f, -4f),
+                floatArrayOf(lx + 1f, 0.002f, 4f), floatArrayOf(lx, 0.002f, 4f)
+            ), cr2, cg2, cb2)
+            lx += 1.75f
+            landIdx++
+        }
+
+        // Marker posts flanking the lane (visual only, outside the lane).
+        val markerXs = floatArrayOf(-20f, -4f, 12f, 28f)
+        for (mi in markerXs.indices) {
+            val mx = markerXs[mi]
+            addQuad(out, arrayOf(
+                floatArrayOf(mx - 0.3f, 0f, -6f), floatArrayOf(mx + 0.3f, 0f, -6f),
+                floatArrayOf(mx + 0.3f, 1.4f, -6f), floatArrayOf(mx - 0.3f, 1.4f, -6f)
+            ), 0.85f, 0.45f, 0.10f)
+            addQuad(out, arrayOf(
+                floatArrayOf(mx - 0.3f, 1.15f, -5.98f), floatArrayOf(mx + 0.3f, 1.15f, -5.98f),
+                floatArrayOf(mx + 0.3f, 1.4f, -5.98f), floatArrayOf(mx - 0.3f, 1.4f, -5.98f)
+            ), 0.92f, 0.92f, 0.92f)
+            addQuad(out, arrayOf(
+                floatArrayOf(mx - 0.3f, 0f, 6f), floatArrayOf(mx + 0.3f, 0f, 6f),
+                floatArrayOf(mx + 0.3f, 1.4f, 6f), floatArrayOf(mx - 0.3f, 1.4f, 6f)
+            ), 0.85f, 0.45f, 0.10f)
+            addQuad(out, arrayOf(
+                floatArrayOf(mx - 0.3f, 1.15f, 5.98f), floatArrayOf(mx + 0.3f, 1.15f, 5.98f),
+                floatArrayOf(mx + 0.3f, 1.4f, 5.98f), floatArrayOf(mx - 0.3f, 1.4f, 5.98f)
+            ), 0.92f, 0.92f, 0.92f)
         }
         return out.toFloatArray()
     }

@@ -9,6 +9,17 @@
         android:layout_width="match_parent"
         android:layout_height="match_parent" />
 
+    <!-- Invisible swipe-steering area (bottom strip). Pedal/reset/camera
+         buttons declared later in the layout sit on top of it, so they
+         stay fully usable while another finger swipes to steer. -->
+    <View
+        android:id="@+id/steerArea"
+        android:layout_width="match_parent"
+        android:layout_height="170dp"
+        android:layout_gravity="bottom|center_horizontal"
+        android:background="#00000000"
+        android:focusable="false" />
+
     <LinearLayout
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
@@ -49,6 +60,17 @@
         android:orientation="horizontal">
 
         <Button
+            android:id="@+id/btnCamera"
+            android:layout_width="112dp"
+            android:layout_height="48dp"
+            android:layout_marginEnd="8dp"
+            android:background="#66000000"
+            android:text="Camera: Chase"
+            android:textColor="#FFFFFF"
+            android:textSize="12sp"
+            android:focusable="false" />
+
+        <Button
             android:id="@+id/btnQuality"
             android:layout_width="118dp"
             android:layout_height="48dp"
@@ -70,34 +92,21 @@
             android:focusable="false" />
     </LinearLayout>
 
-    <LinearLayout
+    <TextView
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:layout_gravity="bottom|start"
-        android:layout_margin="16dp"
-        android:orientation="horizontal">
-
-        <Button
-            android:id="@+id/btnLeft"
-            android:layout_width="76dp"
-            android:layout_height="76dp"
-            android:background="#66000000"
-            android:text="&#9664;"
-            android:textColor="#FFFFFF"
-            android:textSize="28sp"
-            android:focusable="false" />
-
-        <Button
-            android:id="@+id/btnRight"
-            android:layout_width="76dp"
-            android:layout_height="76dp"
-            android:layout_marginStart="12dp"
-            android:background="#66000000"
-            android:text="&#9654;"
-            android:textColor="#FFFFFF"
-            android:textSize="28sp"
-            android:focusable="false" />
-    </LinearLayout>
+        android:layout_marginStart="16dp"
+        android:layout_marginBottom="182dp"
+        android:text="&#9664;  SWIPE TO STEER  &#9654;"
+        android:textColor="#CCFFFFFF"
+        android:textSize="13sp"
+        android:textStyle="bold"
+        android:shadowColor="#80000000"
+        android:shadowDx="1"
+        android:shadowDy="1"
+        android:shadowRadius="3"
+        android:focusable="false" />
 
     <LinearLayout
         android:layout_width="wrap_content"

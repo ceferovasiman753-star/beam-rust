@@ -46,9 +46,12 @@ class SoftBodySim {
             20f, 0f, 6f, 22f, 2.5f, 8f,      // block after the ramp
             25f, 0f, -4f, 26f, 2f, 4f,       // landing wall
             -14f, 0f, -12f, -12f, 4f, -10f,  // pillar block
-            2f, 0f, 12f, 4f, 1.5f, 14f       // far barrier
+            2f, 0f, 12f, 4f, 1.5f, 14f,      // far barrier
+            30f, 0f, -3f, 34f, 1f, 3f,       // low platform after the landing wall
+            -5f, 0f, -14f, -3f, 2.2f, -12f,  // crate stack, slalom
+            19f, 0f, 11f, 23f, 1.6f, 12.5f   // barrier, right-front
         )
-        const val BOX_COUNT = 8
+        const val BOX_COUNT = 11
 
         private const val GRAVITY = 12f
         private const val SUBSTEP = 1f / 120f
@@ -58,6 +61,9 @@ class SoftBodySim {
         private const val SUSP_MAX = 1.05f
         private const val SPAWN_X = -12f
         private const val BOUND = 58f
+        private const val DAMAGE_SPEED_MIN = 2.5f // below this impact speed, no denting
+        private const val REST_MIN_RATIO = 0.55f  // max beam shortening from yielding
+        private const val REST_MAX_RATIO = 1.35f  // max beam stretching from yielding
     }
 
     // Node state (structure-of-arrays, xyz interleaved).
@@ -68,6 +74,10 @@ class SoftBodySim {
     private val invMass = FloatArray(NODE_COUNT)
     private val spawnPos = FloatArray(NODE_COUNT * 3)
     private val groundContact = BooleanArray(NODE_COUNT)
+    private val impactCooldown = FloatArray(NODE_COUNT)  // per-node dent cooldown (s)
+    private val factoryReach = FloatArray(NODE_COUNT)    // node -> neighbour-centroid distance when new
+    private val neighbourSum = FloatArray(NODE_COUNT * 3)
+    private val neighbourCount = IntArray(NODE_COUNT)
 
     // Beams.
     val beamA = IntArray(MAX_BEAMS)
@@ -77,7 +87,7 @@ class SoftBodySim {
     private val beamStiff = FloatArray(MAX_BEAMS)
     private val beamDamp = FloatArray(MAX_BEAMS)
     private val beamPlastic = FloatArray(MAX_BEAMS)
-    private val beamDamage = FloatArray(MAX_BEAMS)
+    val beamDamage = FloatArray(MAX_BEAMS) // read by the renderer for damage tinting
     private val beamBroken = BooleanArray(MAX_BEAMS)
     var beamCount = 0
         private set
@@ -96,6 +106,7 @@ class SoftBodySim {
     val wheelRadius = FloatArray(WHEEL_COUNT)
     private val wheelSpeed = FloatArray(WHEEL_COUNT)
     private val wheelContact = BooleanArray(WHEEL_COUNT)
+    private val suspDamage = FloatArray(WHEEL_COUNT) // permanent sag after bottoming-out
 
     // Car frame + readback for the camera.
     val heading = FloatArray(3)
@@ -104,6 +115,8 @@ class SoftBodySim {
     var centerY = 1.4f
     var centerZ = 0f
     var forwardSpeed = 0f
+    var impactShake = 0f // 0..1, set by hard impacts, decays over time (camera shake)
+    var simTime = 0f
 
     // Input: throttle/brake 0..1, steer -1..1 (+ = left).
     var inputThrottle = 0f
@@ -249,6 +262,26 @@ class SoftBodySim {
         // Wheel attach nodes: FL(4,0)=12, FR(4,2)=14, RL(0,0)=0, RR(0,2)=2.
         wheelAttach[0] = 12; wheelAttach[1] = 14; wheelAttach[2] = 0; wheelAttach[3] = 2
         for (i in 0 until WHEEL_COUNT) wheelRadius[i] = WHEEL_RADIUS
+
+        // Factory reach: distance from each node to its neighbours' centroid.
+        // Used to clamp deformation so the lattice can dent but not explode.
+        val sum = FloatArray(NODE_COUNT * 3)
+        val cnt = IntArray(NODE_COUNT)
+        for (bi in 0 until beamCount) {
+            val a = beamA[bi]; val b = beamB[bi]
+            sum[a * 3] += local[b * 3]; sum[a * 3 + 1] += local[b * 3 + 1]; sum[a * 3 + 2] += local[b * 3 + 2]
+            sum[b * 3] += local[a * 3]; sum[b * 3 + 1] += local[a * 3 + 1]; sum[b * 3 + 2] += local[a * 3 + 2]
+            cnt[a]++; cnt[b]++
+        }
+        for (i in 0 until NODE_COUNT) {
+            if (cnt[i] > 0) {
+                val inv = 1f / cnt[i]
+                val dx = local[i * 3] - sum[i * 3] * inv
+                val dy = local[i * 3 + 1] - sum[i * 3 + 1] * inv
+                val dz = local[i * 3 + 2] - sum[i * 3 + 2] * inv
+                factoryReach[i] = sqrt(dx * dx + dy * dy + dz * dz)
+            }
+        }
     }
 
     fun reset() {
@@ -263,6 +296,9 @@ class SoftBodySim {
             beamDamage[i] = 0f
             beamBroken[i] = false
         }
+        impactCooldown.fill(0f)
+        suspDamage.fill(0f)
+        impactShake = 0f
         for (wi in 0 until WHEEL_COUNT) {
             val a = wheelAttach[wi] * 3
             wheelPos[wi * 3] = pos[a]
@@ -339,12 +375,94 @@ class SoftBodySim {
         forwardSpeed = avx * heading[0] + avz * heading[2]
     }
 
+    /**
+     * Plastic crush around a contact node: yields every beam touching the
+     * node (rest length creeps toward the deformed length, clamped to
+     * [0.55x, 1.35x] of factory), damages them, and pushes neighbouring
+     * nodes inward along -normal so the dent propagates. The caller also
+     * displaces the contact node itself. No allocations.
+     */
+    private fun crushAround(node: Int, nx: Float, ny: Float, nz: Float, dent: Float, strength: Float, shrinkRest: Boolean) {
+        if (strength > impactShake) impactShake = strength
+        impactCooldown[node] = 0.30f
+        for (bi in 0 until beamCount) {
+            val a = beamA[bi]
+            val b = beamB[bi]
+            if (a != node && b != node) continue
+            var newRest: Float
+            if (shrinkRest) {
+                newRest = beamRest[bi] * (1f - 0.10f * strength)
+            } else {
+                val ao = a * 3
+                val bo = b * 3
+                val dx = pos[bo] - pos[ao]
+                val dy = pos[bo + 1] - pos[ao + 1]
+                val dz = pos[bo + 2] - pos[ao + 2]
+                val dist = sqrt(dx * dx + dy * dy + dz * dz)
+                newRest = beamRest[bi] + (dist - beamRest[bi]) * (0.18f + 0.42f * strength)
+            }
+            beamRest[bi] = newRest.coerceIn(beamRestOrig[bi] * REST_MIN_RATIO, beamRestOrig[bi] * REST_MAX_RATIO)
+            beamDamage[bi] = (beamDamage[bi] + 0.08f + 0.30f * strength).coerceAtMost(0.9f)
+        }
+        val push = dent * 0.45f
+        for (bi in 0 until beamCount) {
+            val a = beamA[bi]
+            val b = beamB[bi]
+            var other = -1
+            if (a == node) other = b
+            if (b == node) other = a
+            if (other < 0) continue
+            val oo = other * 3
+            pos[oo] -= nx * push
+            pos[oo + 1] -= ny * push
+            pos[oo + 2] -= nz * push
+        }
+    }
+
+    /** Clamp every node's distance to its neighbours' centroid (anti-explosion). */
+    private fun limitDeformation() {
+        neighbourSum.fill(0f)
+        neighbourCount.fill(0)
+        for (bi in 0 until beamCount) {
+            if (beamBroken[bi]) continue
+            val a = beamA[bi]
+            val b = beamB[bi]
+            val ao = a * 3
+            val bo = b * 3
+            neighbourSum[ao] += pos[bo]; neighbourSum[ao + 1] += pos[bo + 1]; neighbourSum[ao + 2] += pos[bo + 2]
+            neighbourSum[bo] += pos[ao]; neighbourSum[bo + 1] += pos[ao + 1]; neighbourSum[bo + 2] += pos[ao + 2]
+            neighbourCount[a]++
+            neighbourCount[b]++
+        }
+        for (i in 0 until NODE_COUNT) {
+            val cnt = neighbourCount[i]
+            if (cnt <= 0) continue
+            val o = i * 3
+            val inv = 1f / cnt
+            val cx = neighbourSum[o] * inv
+            val cy = neighbourSum[o + 1] * inv
+            val cz = neighbourSum[o + 2] * inv
+            val dx = pos[o] - cx
+            val dy = pos[o + 1] - cy
+            val dz = pos[o + 2] - cz
+            val len = sqrt(dx * dx + dy * dy + dz * dz)
+            val maxLen = factoryReach[i] * 1.45f + 0.12f
+            if (len > maxLen && len > 1e-6f) {
+                val k = maxLen / len
+                pos[o] = cx + dx * k
+                pos[o + 1] = cy + dy * k
+                pos[o + 2] = cz + dz * k
+            }
+        }
+    }
+
     private fun applyWheels() {
         val hx = heading[0]; val hz = heading[2]
         val sx0 = side[0]; val sz0 = side[2]
         for (wi in 0 until WHEEL_COUNT) {
             val front = wi < 2
-            val a = wheelAttach[wi] * 3
+            val nodeIdx = wheelAttach[wi]
+            val a = nodeIdx * 3
             val ax = pos[a]; val ay = pos[a + 1]; val az = pos[a + 2]
             val avx = vel[a]; val avy = vel[a + 1]; val avz = vel[a + 2]
 
@@ -366,8 +484,18 @@ class SoftBodySim {
             var suspForce = 0f
             var vf = 0f
             if (contact) {
-                val compression = (SUSP_REST + WHEEL_RADIUS) - distToGround
-                suspForce = (compression * 30000f - avy * 1200f).coerceIn(0f, 32000f)
+                val dmg = suspDamage[wi]
+                val effRest = SUSP_REST - dmg * 0.18f
+                val compression = (effRest + WHEEL_RADIUS) - distToGround
+                suspForce = (compression * 30000f * (1f - dmg * 0.35f) - avy * 1200f).coerceIn(0f, 32000f)
+
+                // Bottoming-out on a hard landing: permanent suspension sag
+                // plus plastic yielding of the beams around the attach node.
+                if (compression > 0.30f && avy < -3f) {
+                    val st = ((-avy - 3f) / 8f).coerceIn(0f, 1f)
+                    suspDamage[wi] = (dmg + 0.10f + st * 0.25f).coerceAtMost(0.8f)
+                    crushAround(nodeIdx, 0f, 1f, 0f, 0.03f + st * 0.08f, st, true)
+                }
 
                 vf = avx * wfx + avz * wfz
                 val vl = avx * wsx + avz * wsz
@@ -405,14 +533,24 @@ class SoftBodySim {
         }
     }
 
-    private fun collideNode(i: Int) {
+    private fun collideNode(i: Int, registerImpact: Boolean) {
         val r = if (i < 15) 0.22f else 0.18f
         val o = i * 3
         var x = pos[o]; var y = pos[o + 1]; var z = pos[o + 2]
 
+        // Flat ground. Impact speed = approach velocity along the normal.
         if (y < r) {
             y = r
             groundContact[i] = true
+            if (registerImpact && impactCooldown[i] <= 0f) {
+                val imp = -vel[o + 1]
+                if (imp > DAMAGE_SPEED_MIN) {
+                    val st = ((imp - DAMAGE_SPEED_MIN) / 9f).coerceIn(0f, 1f)
+                    val dent = 0.04f + st * 0.16f
+                    crushAround(i, 0f, 1f, 0f, dent, st, false)
+                    y -= dent
+                }
+            }
         }
 
         // Ramp inclined plane.
@@ -427,6 +565,16 @@ class SoftBodySim {
                 x += nx * push
                 y += ny * push
                 groundContact[i] = true
+                if (registerImpact && impactCooldown[i] <= 0f) {
+                    val imp = -(vel[o] * nx + vel[o + 1] * ny)
+                    if (imp > DAMAGE_SPEED_MIN) {
+                        val st = ((imp - DAMAGE_SPEED_MIN) / 9f).coerceIn(0f, 1f)
+                        val dent = 0.04f + st * 0.16f
+                        crushAround(i, nx, ny, 0f, dent, st, false)
+                        x -= nx * dent
+                        y -= ny * dent
+                    }
+                }
             }
         }
 
@@ -449,13 +597,27 @@ class SoftBodySim {
                 if (dy1 < minPen) { minPen = dy1; axis = 3 }
                 if (dz0 < minPen) { minPen = dz0; axis = 4 }
                 if (dz1 < minPen) { axis = 5 }
+                var nnx = 0f
+                var nny = 0f
+                var nnz = 0f
                 when (axis) {
-                    0 -> x = minx
-                    1 -> x = maxx
-                    2 -> y = miny
-                    3 -> { y = maxy; groundContact[i] = true }
-                    4 -> z = minz
-                    else -> z = maxz
+                    0 -> { x = minx; nnx = -1f }
+                    1 -> { x = maxx; nnx = 1f }
+                    2 -> { y = miny; nny = -1f }
+                    3 -> { y = maxy; nny = 1f; groundContact[i] = true }
+                    4 -> { z = minz; nnz = -1f }
+                    else -> { z = maxz; nnz = 1f }
+                }
+                if (registerImpact && impactCooldown[i] <= 0f) {
+                    val imp = -(vel[o] * nnx + vel[o + 1] * nny + vel[o + 2] * nnz)
+                    if (imp > DAMAGE_SPEED_MIN) {
+                        val st = ((imp - DAMAGE_SPEED_MIN) / 9f).coerceIn(0f, 1f)
+                        val dent = 0.04f + st * 0.16f
+                        crushAround(i, nnx, nny, nnz, dent, st, false)
+                        x -= nnx * dent
+                        y -= nny * dent
+                        z -= nnz * dent
+                    }
                 }
             }
         }
@@ -467,6 +629,12 @@ class SoftBodySim {
 
     private fun substep(h: Float) {
         computeHeading()
+        for (i in 0 until NODE_COUNT) {
+            if (impactCooldown[i] > 0f) {
+                impactCooldown[i] -= h
+                if (impactCooldown[i] < 0f) impactCooldown[i] = 0f
+            }
+        }
         force.fill(0f)
         applyWheels()
 
@@ -515,6 +683,7 @@ class SoftBodySim {
                     if (astrain > beamPlastic[bi]) {
                         damage = (damage + (astrain - beamPlastic[bi]) * 1.5f).coerceAtMost(0.85f)
                         rest += (dist - rest) * 0.30f // permanent deformation
+                        rest = rest.coerceIn(beamRestOrig[bi] * REST_MIN_RATIO, beamRestOrig[bi] * REST_MAX_RATIO)
                         if (astrain > 0.75f) {
                             beamBroken[bi] = true
                             beamDamage[bi] = damage
@@ -538,8 +707,11 @@ class SoftBodySim {
                 }
             }
             groundContact.fill(false)
-            for (i in 0 until NODE_COUNT) collideNode(i)
+            for (i in 0 until NODE_COUNT) collideNode(i, it == 0)
         }
+
+        // Dent hard, but never let the lattice explode or invert.
+        limitDeformation()
 
         // Velocities from positions (+ scrape friction when touching ground).
         val invH = 1f / h
@@ -594,6 +766,8 @@ class SoftBodySim {
             }
         }
 
+        impactShake *= 1f / (1f + 5f * h)
+        simTime += h
         computeHeading()
         updateCentre()
     }

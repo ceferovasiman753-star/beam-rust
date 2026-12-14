@@ -10,9 +10,13 @@ build on the first try.
 - Body as a **27-node mass–spring lattice** (~100 beams) on primitive
   `FloatArray`s, solved with a Position Based Dynamics solver at 120 Hz
   substeps — unconditionally stable, unlike raw force springs.
-- Per-beam **stiffness, damping and a plastic-deformation threshold**:
-  hard impacts permanently stretch rest lengths and soften beams
-  (visible crumpling), extreme strain breaks beams.
+- Per-beam **stiffness, damping and a plastic-deformation threshold**.
+  Impacts are measured (approach speed along the contact normal):
+  light taps do not dent, hard hits yield the contact zone, drag
+  neighbouring nodes inward, permanently creep rest lengths (clamped
+  to 0.55x-1.35x of factory so the lattice can crumple but never
+  explode), and bottoming-out leaves lasting suspension sag.
+  Extreme strain breaks beams. Reset restores everything.
 - **Four wheels** with raycast-style spring/damper suspension, friction-circle
   clamped tyre grip, engine drive, braking and reverse-when-stopped.
 - Node collisions against the ground, the launch ramp (inclined plane)
@@ -24,13 +28,22 @@ build on the first try.
 
 - Test polygon: striped launch ramp, tall crates, barriers and a landing wall.
 - Lambert diffuse + Phong specular lighting in OpenGL ES 3.0 shaders.
-- Smooth third-person chase camera following the car's heading.
-- Hold-to-press touch buttons: **GAS**, **BRAKE**, **◀ / ▶**, **Reset**,
-  speedometer, and a **Graphics: High/Low** toggle
-  (High = filled damage-tinted panels + node markers + dense grid + edges,
-  Low = wireframe beams + coarse grid).
-- Car panels/beams are tinted by live beam strain (orange → yellow → red)
-  so deformation reads at a glance. WASD/arrows work on keyboards too.
+- Recognisable car: hood, windshield/rear glass, roof, side windows,
+  bumpers, grille, headlights/taillights, side skirts, mirrors and four
+  steering/rolling wheels — every panel vertex is blended from live
+  soft-body nodes, so the whole skin dents with the lattice.
+- Three cameras (HUD button or `C` key): smooth speed-aware chase cam,
+  cockpit cam glued to the (deforming) roof with impact shake, and a
+  low hood cam.
+- **Swipe steering**: drag a finger left/right on the lower screen to
+  steer proportionally; releasing centres the wheel smoothly. GAS/BRAKE
+  pedals, Reset, camera and graphics buttons sit on top of the swipe
+  area, so multitouch (pedal + swipe at once) works. Arrows/WASD too.
+- Speedometer and a **Graphics: High/Low** toggle
+  (High = filled damage-tinted panels + detail skin + node markers +
+  dense grid + edges, Low = wireframe beams + coarse grid).
+- Car panels/beams are tinted by live beam strain and accumulated
+  damage (orange → yellow → red) so deformation reads at a glance.
 
 ## Build
 
