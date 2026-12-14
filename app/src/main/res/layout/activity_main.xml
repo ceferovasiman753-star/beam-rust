@@ -1,0 +1,137 @@
+<?xml version="1.0" encoding="utf-8"?>
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="#87b5dd">
+
+    <!-- 3D view (OpenGL ES 3.0), filled by MainActivity -->
+    <android.opengl.GLSurfaceView
+        android:id="@+id/glView"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent" />
+
+    <!-- Top-left: title + speedometer -->
+    <LinearLayout
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="top|start"
+        android:layout_margin="12dp"
+        android:orientation="vertical">
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="BEAMRUST"
+            android:textColor="#FFFFFF"
+            android:textSize="20sp"
+            android:textStyle="bold"
+            android:shadowColor="#80000000"
+            android:shadowDx="1"
+            android:shadowDy="1"
+            android:shadowRadius="3" />
+
+        <TextView
+            android:id="@+id/speedText"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="0 km/h"
+            android:textColor="#FFFFFF"
+            android:textSize="16sp"
+            android:shadowColor="#80000000"
+            android:shadowDx="1"
+            android:shadowDy="1"
+            android:shadowRadius="3" />
+    </LinearLayout>
+
+    <!-- Top-right: reset + graphics quality toggle -->
+    <LinearLayout
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="top|end"
+        android:layout_margin="12dp"
+        android:orientation="horizontal">
+
+        <Button
+            android:id="@+id/btnQuality"
+            android:layout_width="110dp"
+            android:layout_height="48dp"
+            android:layout_marginEnd="8dp"
+            android:background="#66000000"
+            android:text="Graphics: High"
+            android:textColor="#FFFFFF"
+            android:textSize="12sp"
+            android:focusable="false" />
+
+        <Button
+            android:id="@+id/btnReset"
+            android:layout_width="92dp"
+            android:layout_height="48dp"
+            android:background="#66000000"
+            android:text="Reset"
+            android:textColor="#FFFFFF"
+            android:textSize="14sp"
+            android:focusable="false" />
+    </LinearLayout>
+
+    <!-- Bottom-left: steering (hold) -->
+    <LinearLayout
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="bottom|start"
+        android:layout_margin="16dp"
+        android:orientation="horizontal">
+
+        <Button
+            android:id="@+id/btnLeft"
+            android:layout_width="76dp"
+            android:layout_height="76dp"
+            android:background="#66000000"
+            android:text="&#9664;"
+            android:textColor="#FFFFFF"
+            android:textSize="28sp"
+            android:focusable="false" />
+
+        <Button
+            android:id="@+id/btnRight"
+            android:layout_width="76dp"
+            android:layout_height="76dp"
+            android:layout_marginStart="12dp"
+            android:background="#66000000"
+            android:text="&#9654;"
+            android:textColor="#FFFFFF"
+            android:textSize="28sp"
+            android:focusable="false" />
+    </LinearLayout>
+
+    <!-- Bottom-right: brake/reverse + gas (hold) -->
+    <LinearLayout
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="bottom|end"
+        android:layout_margin="16dp"
+        android:orientation="horizontal">
+
+        <Button
+            android:id="@+id/btnBrake"
+            android:layout_width="76dp"
+            android:layout_height="76dp"
+            android:background="#66800000"
+            android:text="BRAKE"
+            android:textColor="#FFFFFF"
+            android:textSize="13sp"
+            android:textStyle="bold"
+            android:focusable="false" />
+
+        <Button
+            android:id="@+id/btnGas"
+            android:layout_width="76dp"
+            android:layout_height="76dp"
+            android:layout_marginStart="12dp"
+            android:background="#66006000"
+            android:text="GAS"
+            android:textColor="#FFFFFF"
+            android:textSize="16sp"
+            android:textStyle="bold"
+            android:focusable="false" />
+    </LinearLayout>
+</FrameLayout>

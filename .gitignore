@@ -1,0 +1,18 @@
+# Android / Gradle
+.gradle/
+build/
+app/build/
+local.properties
+*.iml
+.idea/
+captures/
+
+# Native library built in CI by cargo-ndk (placed into jniLibs at build time)
+app/src/main/jniLibs/
+
+# Rust
+rust/target/
+
+# OS
+.DS_Store
+Thumbs.db
