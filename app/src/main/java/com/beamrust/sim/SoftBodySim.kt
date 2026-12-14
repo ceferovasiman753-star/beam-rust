@@ -334,7 +334,8 @@ class SoftBodySim {
         }
         val inv = 1f / NODE_COUNT
         centerX = sx * inv; centerY = sy * inv; centerZ = sz * inv
-        val avx = vx * inv; avz = vz * inv
+        val avx = vx * inv
+        val avz = vz * inv
         forwardSpeed = avx * heading[0] + avz * heading[2]
     }
 
