@@ -59,7 +59,7 @@ class SoftBodySim {
         )
         const val BOX_COUNT = 11
 
-        private const val GRAVITY = 12f
+        private const val GRAVITY = 13f
         private const val SUBSTEP = 1f / 120f
         private const val ITERATIONS = 14
         private const val WHEEL_RADIUS = 0.34f
@@ -554,10 +554,20 @@ class SoftBodySim {
             val tx = cx + fwdX * rx + ux * ry + sideX * rz
             val ty = cy + fwdY * rx + uy * ry + sideY * rz
             val tz = cz + fwdZ * rx + uz * ry + sideZ * rz
-            val k = 0.40f * (1f - nodeDamage[i] * 0.9f)
-            pos[o] += (tx - pos[o]) * k
-            pos[o + 1] += (ty - pos[o + 1]) * k
-            pos[o + 2] += (tz - pos[o + 2]) * k
+            var kk = 0.40f * (1f - nodeDamage[i] * 0.9f)
+            val ddx = tx - pos[o]
+            val ddy = ty - pos[o + 1]
+            val ddz = tz - pos[o + 2]
+            val dlen = sqrt(ddx * ddx + ddy * ddy + ddz * ddz)
+            // Cap shape-matching travel per substep (<= ~5 m/s implied).
+            val maxCorr = 0.04f
+            if (dlen > maxCorr && dlen > 1e-6f) {
+                val capK = maxCorr / dlen
+                if (capK < kk) kk = capK
+            }
+            pos[o] += ddx * kk
+            pos[o + 1] += ddy * kk
+            pos[o + 2] += ddz * kk
         }
     }
 
@@ -637,7 +647,7 @@ class SoftBodySim {
                 val compression = (effRest + WHEEL_RADIUS) - distToGround
                 // Stiffer spring + much stronger damping than before: the old
                 // setup was heavily underdamped and bounced on flat ground.
-                val suspRaw = (compression * 36000f * (1f - dmg * 0.35f) - avy * 3200f).coerceIn(0f, 42000f)
+                val suspRaw = (compression * 36000f * (1f - dmg * 0.35f) - avy * 3200f).coerceIn(0f, 26000f)
                 // Rate-limit force changes between substeps (no force spikes).
                 val suspDeltaMax = 60000f * h
                 suspForce = suspRaw.coerceIn(suspPrev[wi] - suspDeltaMax, suspPrev[wi] + suspDeltaMax)
@@ -651,8 +661,8 @@ class SoftBodySim {
                     crushAround(nodeIdx, 0f, 1f, 0f, 0.03f + st * 0.08f, st, true)
                 }
 
-                vf = avx * wfx + avz * wfz
-                val vl = avx * wsx + avz * wsz
+                vf = (avx * wfx + avz * wfz).coerceIn(-35f, 35f)
+                val vl = (avx * wsx + avz * wsz).coerceIn(-35f, 35f)
 
                 val enginePerWheel = if (front) 2200f else 2800f
                 var drive = inputThrottle * enginePerWheel
@@ -820,7 +830,7 @@ class SoftBodySim {
         }
 
         // Integrate (semi-implicit Euler prediction for PBD).
-        val dampFactor = 1f / (1f + 0.12f * h)
+        val dampFactor = 1f / (1f + 0.22f * h)
         for (i in 0 until NODE_COUNT) {
             val o = i * 3
             val invM = invMass[i]
@@ -869,8 +879,14 @@ class SoftBodySim {
                 val wsum = wa + wb
                 if (wsum < 1e-9f) continue
                 val diff = (dist - rest) / dist * stiff
-                val ca = diff * (wa / wsum)
-                val cb = diff * (wb / wsum)
+                // Cap the positional correction per iteration: a stretched
+                // beam must never teleport nodes (explosive velocity spike
+                // when velocities are re-derived from positions).
+                var corrScale = 1f
+                val corrMag = abs(dist - rest) * stiff
+                if (corrMag > 0.08f) corrScale = 0.08f / corrMag
+                val ca = diff * (wa / wsum) * corrScale
+                val cb = diff * (wb / wsum) * corrScale
                 pos[ao] += dx * ca; pos[ao + 1] += dy * ca; pos[ao + 2] += dz * ca
                 pos[bo] -= dx * cb; pos[bo + 1] -= dy * cb; pos[bo + 2] -= dz * cb
                 if (it == 0) {
@@ -928,12 +944,30 @@ class SoftBodySim {
             vel[bo] -= dx * cb; vel[bo + 1] -= dy * cb; vel[bo + 2] -= dz * cb
         }
 
-        // Cap node velocity: no spikes, no launch-into-orbit glitches.
+        // Cap node velocity per component and in magnitude: no spikes,
+        // no launch-into-orbit glitches. Upward speed is capped hardest
+        // so the car can jump off the ramp but never rocket into the sky.
         for (i in 0 until NODE_COUNT) {
             val o = i * 3
+            vel[o] = vel[o].coerceIn(-38f, 38f)
+            vel[o + 2] = vel[o + 2].coerceIn(-38f, 38f)
+            vel[o + 1] = vel[o + 1].coerceIn(-30f, 15f)
+
+            // Soft height limiter: above ~6 m over the local surface the
+            // vertical velocity is gently pulled back down; far above
+            // that, upward motion is cancelled outright. The car can
+            // still fly off the ramp, but never leaves the scene or
+            // hangs frozen in the air.
+            val gh = groundHeight(pos[o], pos[o + 2])
+            val above = pos[o + 1] - gh
+            if (above > 6f) {
+                vel[o + 1] -= (above - 6f) * 5f * h
+                if (above > 18f && vel[o + 1] > 0f) vel[o + 1] = 0f
+            }
+
             val sp2 = vel[o] * vel[o] + vel[o + 1] * vel[o + 1] + vel[o + 2] * vel[o + 2]
-            if (sp2 > 2025f) {
-                val k = 45f / sqrt(sp2)
+            if (sp2 > 1764f) {
+                val k = 42f / sqrt(sp2)
                 vel[o] *= k
                 vel[o + 1] *= k
                 vel[o + 2] *= k

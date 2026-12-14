@@ -12,8 +12,11 @@ build on the first try.
   `FloatArray`s, solved with a Position Based Dynamics solver at 120 Hz
   substeps — unconditionally stable, unlike raw force springs.
 - **Shape matching** to a rigid factory reference (per-node strength
-  weakened by accumulated damage) keeps the body from accordioning
-  under acceleration/braking while real dents persist; per-beam
+  weakened by accumulated damage, with per-iteration/per-substep caps
+  on beam and shape-matching corrections) keeps the body from
+  accordioning under acceleration/braking while real dents persist;
+  per-component velocity caps and a soft height limiter stop launch
+  glitches; per-beam
   **stiffness, damping and a plastic-deformation threshold**.
   Impacts are measured (approach speed along the contact normal):
   light taps do not dent, hard hits yield the contact zone, drag

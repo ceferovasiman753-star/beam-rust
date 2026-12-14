@@ -313,21 +313,30 @@ class GLRenderer(
             targetX = desiredX + lookHx * 10f - upX * pitchDrop
             targetY = desiredY - upY * pitchDrop
             targetZ = desiredZ + lookHz * 10f - upZ * pitchDrop
+            val cockpitGround = sim.groundHeight(targetX, targetZ) + 0.4f
+            if (targetY < cockpitGround) targetY = cockpitGround
             camUpX = upX; camUpY = upY; camUpZ = upZ
             smoothPos = 18.0
             smoothTarget = 22.0
         } else if (cameraMode == 2) {
-            // Hood cam: low over the front axle row (xi=5, nodes 20..23).
+            // Hood cam: just above the hood between the front axle row
+            // (xi=5, nodes 20..23) and the nose, looking forward along the
+            // hood at the road. Eye/aim are clamped above the local surface
+            // so the view can never point into the floor or the sky.
             val fx = (sim.pos[60] + sim.pos[63] + sim.pos[66] + sim.pos[69]) / 4f
             val fy = (sim.pos[61] + sim.pos[64] + sim.pos[67] + sim.pos[70]) / 4f
             val fz = (sim.pos[62] + sim.pos[65] + sim.pos[68] + sim.pos[71]) / 4f
-            desiredX = fx + lookHx * 0.85f + upX * 0.55f
-            desiredY = fy + upY * 0.55f
-            desiredZ = fz + lookHz * 0.85f + upZ * 0.55f
-            val pitchDropHood = 0.35f + camLookPitch * 3f
+            desiredX = fx + lookHx * 0.45f + upX * 0.62f
+            desiredY = fy + upY * 0.62f
+            desiredZ = fz + lookHz * 0.45f + upZ * 0.62f
+            val eyeGround = sim.groundHeight(desiredX, desiredZ) + 0.8f
+            if (desiredY < eyeGround) desiredY = eyeGround
+            val pitchDropHood = 0.18f + camLookPitch * 2.5f
             targetX = desiredX + lookHx * 12f - upX * pitchDropHood
             targetY = desiredY - upY * pitchDropHood
             targetZ = desiredZ + lookHz * 12f - upZ * pitchDropHood
+            val hoodGround = sim.groundHeight(targetX, targetZ) + 0.5f
+            if (targetY < hoodGround) targetY = hoodGround
             camUpX = upX; camUpY = upY; camUpZ = upZ
             smoothPos = 15.0
             smoothTarget = 20.0
