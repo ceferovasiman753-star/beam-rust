@@ -82,6 +82,7 @@ class GLRenderer(
     private var camUpZ = 0f
     private var snapCamera = true
     private var steerSmooth = 0f
+    private var speedSmooth = 0f
 
     /** Free-look offsets from camera swipe: yaw>0 = look right, pitch>0 = look down. */
     @Volatile var camLookYaw = 0f
@@ -179,6 +180,7 @@ class GLRenderer(
         if (resetRequested) {
             resetRequested = false
             sim.reset()
+            speedSmooth = 0f
             snapCamera = true
         }
 
@@ -194,7 +196,12 @@ class GLRenderer(
         sim.setInput(throttle, brake, steerSmooth)
         sim.step(dt)
 
-        val kmh = abs(sim.forwardSpeed * 3.6f).roundToInt()
+        // Lightly smoothed speedometer: physics micro-spikes never make
+        // the readout jump between 1 and 135 km/h frame to frame.
+        val kmhRaw = abs(sim.forwardSpeed * 3.6f)
+        val speedK = (1.0 - exp(-8.0 * dt.toDouble())).toFloat()
+        speedSmooth += (kmhRaw - speedSmooth) * speedK
+        val kmh = speedSmooth.roundToInt()
         if (kmh != lastSpeed) {
             lastSpeed = kmh
             onSpeedKmh(kmh)

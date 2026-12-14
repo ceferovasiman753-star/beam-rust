@@ -66,6 +66,7 @@ class SoftBodySim {
         private const val SUSP_REST = 0.68f
         private const val SUSP_MAX = 1.05f
         private const val SPAWN_X = -12f
+        private const val SPAWN_DROP = 0.15f // spawn at static suspension equilibrium (no drop/bounce at t=0)
         private const val BOUND = 58f
         private const val DAMAGE_SPEED_MIN = 2.5f // below this impact speed, no denting
         private const val REST_MIN_RATIO = 0.55f  // max beam shortening from yielding
@@ -225,7 +226,7 @@ class SoftBodySim {
         }
         for (i in 0 until NODE_COUNT) {
             spawnPos[i * 3] = local[i * 3] + SPAWN_X
-            spawnPos[i * 3 + 1] = local[i * 3 + 1]
+            spawnPos[i * 3 + 1] = local[i * 3 + 1] - SPAWN_DROP
             spawnPos[i * 3 + 2] = local[i * 3 + 2]
             invMass[i] = 1f / if (i < LOWER_COUNT) 50f else 35f
         }
@@ -349,7 +350,7 @@ class SoftBodySim {
         impactCooldown.fill(0f)
         nodeDamage.fill(0f)
         suspDamage.fill(0f)
-        suspPrev.fill(0f)
+        suspPrev.fill(6100f) // start at static equilibrium force: no drop/bounce on spawn or reset
         drivePrev.fill(0f)
         latPrev.fill(0f)
         physicsAcc = 0f
@@ -554,20 +555,32 @@ class SoftBodySim {
             val tx = cx + fwdX * rx + ux * ry + sideX * rz
             val ty = cy + fwdY * rx + uy * ry + sideY * rz
             val tz = cz + fwdZ * rx + uz * ry + sideZ * rz
-            var kk = 0.40f * (1f - nodeDamage[i] * 0.9f)
             val ddx = tx - pos[o]
             val ddy = ty - pos[o + 1]
             val ddz = tz - pos[o + 2]
             val dlen = sqrt(ddx * ddx + ddy * ddy + ddz * ddz)
-            // Cap shape-matching travel per substep (<= ~5 m/s implied).
-            val maxCorr = 0.04f
-            if (dlen > maxCorr && dlen > 1e-6f) {
-                val capK = maxCorr / dlen
-                if (capK < kk) kk = capK
+            // Strict deformation radius from the rigid factory shape:
+            // undamaged nodes stay within 0.12 m, damaged ones may dent
+            // up to 0.47 m. This makes stretching/accordion under normal
+            // driving impossible while real impact dents persist.
+            val maxDev = 0.12f + nodeDamage[i] * 0.35f
+            if (dlen > maxDev && dlen > 1e-6f) {
+                val s = maxDev / dlen
+                pos[o] = tx - ddx * s
+                pos[o + 1] = ty - ddy * s
+                pos[o + 2] = tz - ddz * s
+            } else {
+                var kk = 0.40f * (1f - nodeDamage[i] * 0.9f)
+                // Cap shape-matching travel per substep (<= ~5 m/s implied).
+                val maxCorr = 0.04f
+                if (dlen > maxCorr && dlen > 1e-6f) {
+                    val capK = maxCorr / dlen
+                    if (capK < kk) kk = capK
+                }
+                pos[o] += ddx * kk
+                pos[o + 1] += ddy * kk
+                pos[o + 2] += ddz * kk
             }
-            pos[o] += ddx * kk
-            pos[o + 1] += ddy * kk
-            pos[o + 2] += ddz * kk
         }
     }
 
@@ -671,7 +684,7 @@ class SoftBodySim {
                     else drive += -inputBrake * 1100f // reverse
                 }
                 drive += -vf * 60f // rolling resistance
-                val driveDeltaMax = 45000f * h
+                val driveDeltaMax = 18000f * h
                 drive = drive.coerceIn(drivePrev[wi] - driveDeltaMax, drivePrev[wi] + driveDeltaMax)
                 drivePrev[wi] = drive
 
@@ -949,8 +962,8 @@ class SoftBodySim {
         // so the car can jump off the ramp but never rocket into the sky.
         for (i in 0 until NODE_COUNT) {
             val o = i * 3
-            vel[o] = vel[o].coerceIn(-38f, 38f)
-            vel[o + 2] = vel[o + 2].coerceIn(-38f, 38f)
+            vel[o] = vel[o].coerceIn(-33f, 33f)
+            vel[o + 2] = vel[o + 2].coerceIn(-33f, 33f)
             vel[o + 1] = vel[o + 1].coerceIn(-30f, 15f)
 
             // Soft height limiter: above ~6 m over the local surface the
@@ -966,8 +979,8 @@ class SoftBodySim {
             }
 
             val sp2 = vel[o] * vel[o] + vel[o + 1] * vel[o + 1] + vel[o + 2] * vel[o + 2]
-            if (sp2 > 1764f) {
-                val k = 42f / sqrt(sp2)
+            if (sp2 > 1296f) {
+                val k = 36f / sqrt(sp2)
                 vel[o] *= k
                 vel[o + 1] *= k
                 vel[o + 2] *= k
