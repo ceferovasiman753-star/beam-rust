@@ -9,15 +9,10 @@ android {
 
     defaultConfig {
         applicationId = "com.beamrust.sim"
-        minSdk = 26
+        minSdk = 24
         targetSdk = 34
         versionCode = 1
-        versionName = "0.1.0"
-
-        // The Rust core is built for arm64-v8a only (see GitHub Actions).
-        ndk {
-            abiFilters += "arm64-v8a"
-        }
+        versionName = "1.0.0"
     }
 
     buildTypes {
@@ -28,9 +23,6 @@ android {
                 "proguard-rules.pro"
             )
         }
-        debug {
-            // Debug APK is what CI publishes as an artifact.
-        }
     }
 
     compileOptions {
@@ -40,15 +32,8 @@ android {
     kotlinOptions {
         jvmTarget = "17"
     }
-
-    packaging {
-        jniLibs {
-            useLegacyPackaging = true
-        }
-    }
 }
 
 dependencies {
-    // Intentionally dependency-free: plain Android framework + Kotlin stdlib.
-    // Keeps the APK small and the cloud build fast and stable.
+    // No third-party dependencies: Android framework + Kotlin stdlib only.
 }

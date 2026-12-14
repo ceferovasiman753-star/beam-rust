@@ -5,18 +5,15 @@ import android.opengl.GLSurfaceView
 import android.os.Bundle
 import android.view.KeyEvent
 import android.view.MotionEvent
-import android.view.View
 import android.view.WindowManager
 import android.widget.Button
 import android.widget.TextView
-import android.widget.Toast
 
 /**
- * Single-activity shell: GLSurfaceView (game) + touch controls overlay.
- *
- * Buttons are hold-to-actuate: ACTION_DOWN sets the matching [InputState]
- * flag, ACTION_UP/CANCEL clears it. The renderer forwards the flags to
- * the Rust core every frame and also honours WASD / arrow keys.
+ * Single-activity shell: GLSurfaceView + hold-to-actuate touch controls.
+ * GAS / BRAKE / left / right set flags in [InputState] while pressed;
+ * Reset and the Low/High graphics toggle are plain clicks.
+ * WASD / arrow keys also drive (emulator & hardware keyboards).
  */
 class MainActivity : Activity() {
 
@@ -24,8 +21,7 @@ class MainActivity : Activity() {
     private lateinit var speedText: TextView
     private lateinit var btnQuality: Button
     private val input = InputState()
-    private var sim: NativeSim? = null
-    private var renderer: SimRenderer? = null
+    private var renderer: GLRenderer? = null
     private var lastSpeedShown = -1
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -37,17 +33,11 @@ class MainActivity : Activity() {
         speedText = findViewById(R.id.speedText)
         btnQuality = findViewById(R.id.btnQuality)
 
-        val nativeSim = NativeSim()
-        sim = nativeSim
-        if (!nativeSim.isReady) {
-            Toast.makeText(this, "Native physics lib unavailable (arm64-v8a)", Toast.LENGTH_LONG).show()
-        }
-
-        val density = resources.displayMetrics.density
-        val rend = SimRenderer(nativeSim, input, density) { kmh ->
+        val sim = SoftBodySim()
+        val rend = GLRenderer(sim, input, resources.displayMetrics.density) { kmh ->
             if (kmh != lastSpeedShown) {
                 lastSpeedShown = kmh
-                glView.post { speedText.text = "$kmh km/h" }
+                speedText.post { speedText.text = "$kmh km/h" }
             }
         }
         renderer = rend
@@ -55,7 +45,6 @@ class MainActivity : Activity() {
         glView.setEGLContextClientVersion(3)
         glView.setEGLConfigChooser(8, 8, 8, 8, 16, 0)
         glView.setRenderer(rend)
-        // Continuous rendering: the Rust core advances with real frame time.
 
         bindHoldButton(R.id.btnGas) { input.gas = it }
         bindHoldButton(R.id.btnBrake) { input.brake = it }
@@ -66,9 +55,8 @@ class MainActivity : Activity() {
             rend.resetRequested = true
         }
         btnQuality.setOnClickListener {
-            val high = !rend.highQuality
-            rend.setHighQuality(high)
-            btnQuality.text = if (high) "Graphics: High" else "Graphics: Low"
+            rend.highQuality = !rend.highQuality
+            btnQuality.text = if (rend.highQuality) "Graphics: High" else "Graphics: Low"
             glView.requestRender()
         }
     }
@@ -101,13 +89,6 @@ class MainActivity : Activity() {
         if (::glView.isInitialized) glView.onResume()
     }
 
-    override fun onDestroy() {
-        sim?.destroy()
-        sim = null
-        super.onDestroy()
-    }
-
-    // Keyboard driving (emulator / hardware keyboard): WASD + arrows.
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
         when (keyCode) {
             KeyEvent.KEYCODE_W, KeyEvent.KEYCODE_DPAD_UP -> input.gas = true

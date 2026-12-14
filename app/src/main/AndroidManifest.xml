@@ -1,18 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
-    <!-- OpenGL ES 3.0 is required by the renderer. arm64-v8a native lib. -->
     <uses-feature
         android:name="android.hardware.opengles.version"
         android:glEsVersion="0x00030000"
         android:required="true" />
-    <uses-feature
-        android:name="android.hardware.screen.landscape"
-        android:required="false" />
 
     <application
         android:label="BeamRust"
-        android:theme="@android:style/Theme.Material.NoActionBar"
         android:allowBackup="false">
 
         <activity
@@ -20,8 +15,7 @@
             android:exported="true"
             android:screenOrientation="landscape"
             android:configChanges="orientation|screenSize|keyboardHidden"
-            android:theme="@android:style/Theme.Material.NoActionBar"
-            android:windowSoftInputMode="adjustNothing">
+            android:theme="@android:style/Theme.Material.NoActionBar">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />

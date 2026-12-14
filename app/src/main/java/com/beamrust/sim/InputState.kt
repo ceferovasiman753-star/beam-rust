@@ -1,15 +1,11 @@
 package com.beamrust.sim
 
-/**
- * Mutable control state shared between the UI thread (touch buttons,
- * keyboard) and the GL thread (which forwards it to the Rust core).
- * Fields are volatile because they are written and read on different threads.
- */
+/** Hold-state for on-screen / keyboard controls, shared UI thread -> GL thread. */
 class InputState {
-    @Volatile var gas: Boolean = false
-    @Volatile var brake: Boolean = false
-    @Volatile var left: Boolean = false
-    @Volatile var right: Boolean = false
+    @Volatile var gas = false
+    @Volatile var brake = false
+    @Volatile var left = false
+    @Volatile var right = false
 
     fun clear() {
         gas = false

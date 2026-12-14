@@ -4,13 +4,11 @@
     android:layout_height="match_parent"
     android:background="#87b5dd">
 
-    <!-- 3D view (OpenGL ES 3.0), filled by MainActivity -->
     <android.opengl.GLSurfaceView
         android:id="@+id/glView"
         android:layout_width="match_parent"
         android:layout_height="match_parent" />
 
-    <!-- Top-left: title + speedometer -->
     <LinearLayout
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
@@ -43,7 +41,6 @@
             android:shadowRadius="3" />
     </LinearLayout>
 
-    <!-- Top-right: reset + graphics quality toggle -->
     <LinearLayout
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
@@ -53,7 +50,7 @@
 
         <Button
             android:id="@+id/btnQuality"
-            android:layout_width="110dp"
+            android:layout_width="118dp"
             android:layout_height="48dp"
             android:layout_marginEnd="8dp"
             android:background="#66000000"
@@ -73,7 +70,6 @@
             android:focusable="false" />
     </LinearLayout>
 
-    <!-- Bottom-left: steering (hold) -->
     <LinearLayout
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
@@ -103,7 +99,6 @@
             android:focusable="false" />
     </LinearLayout>
 
-    <!-- Bottom-right: brake/reverse + gas (hold) -->
     <LinearLayout
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
@@ -113,7 +108,7 @@
 
         <Button
             android:id="@+id/btnBrake"
-            android:layout_width="76dp"
+            android:layout_width="84dp"
             android:layout_height="76dp"
             android:background="#66800000"
             android:text="BRAKE"

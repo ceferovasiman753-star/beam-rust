@@ -1,55 +1,52 @@
 # BeamRust — 3D soft-body car simulator for Android
 
-A minimal BeamNG.drive-inspired sandbox: the **vehicle physics core is written
-in Rust** (compiled to `libbeamrust.so` for `arm64-v8a` via `cargo-ndk` + JNI),
-the **Android shell is plain Kotlin + OpenGL ES 3.0** with no heavy engines
-or third-party UI libraries, keeping the APK small and cloud builds fast.
+A BeamNG.drive-inspired sandbox built with **pure Kotlin + OpenGL ES 3.0**:
+no game engines, no NDK, no Rust, no third-party dependencies — a standard
+Android Gradle project (`compileSdk 34`, `minSdk 24`) that any cloud CI can
+build on the first try.
 
-## Soft-body physics (Rust, `rust/src/physics.rs`)
+## Soft-body physics (`SoftBodySim.kt`)
 
-- **Mass–spring lattice body**: 27 nodes (lower frame + cabin) joined by
-  ~120 beams, solved with a Position Based Dynamics distance-constraint
-  solver (14 iterations × up to 120 Hz substeps).
-- **Per-beam stiffness and damping** (frame rails stiff, diagonals softer).
-- **Plastic deformation**: when a beam's strain exceeds its threshold its
-  rest length permanently creeps and its stiffness drops — the bodywork
-  really crumples and stays crumpled. Extreme strain breaks the beam.
-- **4-wheel suspension**: raycast-style spring/damper at each lower corner
-  with tyre grip (friction-circle clamped), engine drive, braking and
-  reverse-when-stopped.
-- **Collisions**: nodes collide with the ground plane, the launch ramp
-  (inclined plane) and solid obstacle boxes.
+- Body as a **27-node mass–spring lattice** (~100 beams) on primitive
+  `FloatArray`s, solved with a Position Based Dynamics solver at 120 Hz
+  substeps — unconditionally stable, unlike raw force springs.
+- Per-beam **stiffness, damping and a plastic-deformation threshold**:
+  hard impacts permanently stretch rest lengths and soften beams
+  (visible crumpling), extreme strain breaks beams.
+- **Four wheels** with raycast-style spring/damper suspension, friction-circle
+  clamped tyre grip, engine drive, braking and reverse-when-stopped.
+- Node collisions against the ground, the launch ramp (inclined plane)
+  and concrete boxes/barriers.
+- **Zero allocation in the game loop**: all state lives in preallocated
+  primitive arrays; stepping and rendering create no objects per frame.
 
-## Scene & controls (Kotlin, OpenGL ES 3.0)
+## Graphics & controls
 
-- Test polygon with a striped launch ramp, crates, barriers and a landing wall.
-- Smooth third-person chase camera driven by the car's Rust heading.
-- Touch controls (hold): **GAS**, **BRAKE** (brakes, reverses when stopped),
-  **◀ / ▶**, **Reset**, speedometer, and a **Graphics: High/Low** toggle
-  (High = filled deformation-tinted panels + node markers + dense grid,
+- Test polygon: striped launch ramp, tall crates, barriers and a landing wall.
+- Lambert diffuse + Phong specular lighting in OpenGL ES 3.0 shaders.
+- Smooth third-person chase camera following the car's heading.
+- Hold-to-press touch buttons: **GAS**, **BRAKE**, **◀ / ▶**, **Reset**,
+  speedometer, and a **Graphics: High/Low** toggle
+  (High = filled damage-tinted panels + node markers + dense grid + edges,
   Low = wireframe beams + coarse grid).
-- Panel/beams are coloured by live beam strain in the renderer, so damage
-  shows up as orange → yellow → red.
+- Car panels/beams are tinted by live beam strain (orange → yellow → red)
+  so deformation reads at a glance. WASD/arrows work on keyboards too.
 
 ## Build
 
-Every `git push` to `main` triggers `.github/workflows/build-apk.yml`, which
-installs Rust + `cargo-ndk` + Android SDK/NDK 26, runs the Rust unit tests,
-cross-compiles the native library for `arm64-v8a`, builds a debug APK with
-Gradle and uploads it as a workflow artifact.
+Every push to `main` runs `.github/workflows/build.yml`
+(`ubuntu-latest`, JDK 17, `setup-gradle`) which builds the debug APK and
+uploads `app/build/outputs/apk/debug/app-debug.apk` as an artifact.
 
-Local build (requires Android SDK/NDK, Rust and `cargo-ndk`):
-
-```bash
-cargo test --manifest-path rust/Cargo.toml
-cargo ndk -t arm64-v8a -o app/src/main/jniLibs build --release --manifest-path rust/Cargo.toml
-./gradlew assembleDebug
-```
+Local build: `./gradlew assembleDebug`
 
 ## Layout
 
 ```
-rust/        physics core (scene.rs, physics.rs, JNI bridge in lib.rs)
-app/         Kotlin + OpenGL ES 3.0 Android app
-.github/workflows/build-apk.yml   CI: test -> .so -> APK artifact
+app/src/main/java/com/beamrust/sim/
+  MainActivity.kt   activity + touch/keyboard controls
+  GLRenderer.kt     OpenGL ES 3.0 scene, lighting, camera (zero-alloc frame)
+  SoftBodySim.kt    soft-body physics core (primitive arrays only)
+  InputState.kt     shared control flags
+.github/workflows/build.yml   CI: build + upload APK artifact
 ```
